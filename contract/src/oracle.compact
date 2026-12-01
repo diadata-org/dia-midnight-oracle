@@ -1,4 +1,4 @@
-pragma language_version >= 0.14.0;
+pragma language_version >= 0.28.0;
 
 import CompactStandardLibrary;
 
@@ -7,11 +7,17 @@ export struct OracleValue {
   timestamp: Uint<128>,
 }
 
-export ledger oracle_updater: ZswapCoinPublicKey;
+// Hash of the updater's secret (see updater_commitment_of). Writes are authorized by proving
+// knowledge of the secret. `ownPublicKey()` is not used: it is a value the caller supplies to its own
+// proof, not bound to the wallet that signs the transaction, so any caller can claim any key.
+export ledger updater_commitment: Bytes<32>;
 export ledger values: Map<Opaque<"string">, OracleValue>;
 
-constructor() {
-  oracle_updater = ownPublicKey();
+// The updater secret, supplied by the updater's DApp (oracle-cli, feeder) and never disclosed.
+witness updater_secret(): Bytes<32>;
+
+constructor(commitment: Bytes<32>) {
+  updater_commitment = disclose(commitment);
 }
 
 export circuit get_value(key: Opaque<"string">): OracleValue {
@@ -21,25 +27,47 @@ export circuit get_value(key: Opaque<"string">): OracleValue {
   return values.lookup(disclose(key));
 }
 
-// 0200ce9c40ab6227a22c34adba2d7f83bcb2083f44acac29e15c42354f4259750d75
+// Writes only move a key forward in time: an entry whose timestamp is not newer than the stored one is
+// skipped, not rejected, so one stale entry does not fail its batch. A replayed or delayed write can
+// therefore never roll a price back to an older value with an older timestamp.
 export circuit set_value(key: Opaque<"string">, value: OracleValue): [] {
   assert_oracle_updater();
-  values.insert(disclose(key), disclose(value));
+  write_if_newer(key, value);
 }
 
 export circuit set_multiple_values(batch: Vector<10, [Opaque<"string">, OracleValue]>): [] {
   assert_oracle_updater();
 
   for (const entry of batch) {
-    values.insert(disclose(entry[0]), disclose(entry[1]));
+    write_if_newer(entry[0], entry[1]);
   }
 }
 
-export circuit change_oracle_updater(new_oracle_updater: ZswapCoinPublicKey): [] {
+circuit write_if_newer(key: Opaque<"string">, value: OracleValue): [] {
+  const k = disclose(key);
+  const v = disclose(value);
+  if (values.member(k)) {
+    if (values.lookup(k).timestamp < v.timestamp) {
+      values.insert(k, v);
+    }
+  } else {
+    values.insert(k, v);
+  }
+}
+
+// Hands the updater role to the holder of the secret behind `new_commitment`.
+export circuit change_oracle_updater(new_commitment: Bytes<32>): [] {
   assert_oracle_updater();
-  oracle_updater = disclose(new_oracle_updater);
+  updater_commitment = disclose(new_commitment);
+}
+
+// The commitment stored for an updater secret. Domain-separated, so the hash of this secret is not
+// reusable as a commitment in another contract.
+export pure circuit updater_commitment_of(secret: Bytes<32>): Bytes<32> {
+  return persistentHash<Vector<2, Bytes<32>>>([pad(32, "dia:oracle:updater:v1"), secret]);
 }
 
 circuit assert_oracle_updater(): [] {
-  assert(ownPublicKey() == oracle_updater, "Caller is not the oracle updater");
+  assert(disclose(updater_commitment_of(updater_secret()) == updater_commitment),
+         "Caller is not the oracle updater");
 }

@@ -69,7 +69,39 @@ npm run start-testnet-remote
 
 > You can also use the CLI to join a deployed instance of the oracle and interact with it.
 
+## Updater authorization
+
+Writes (`set_value`, `set_multiple_values`, `change_oracle_updater`) are authorized by a 32-byte updater
+secret. The contract stores only its commitment (`updater_commitment`, a domain-separated
+`persistentHash` of the secret), and a writer proves it knows the secret through the `updater_secret`
+witness, which is never disclosed.
+
+Earlier versions compared `ownPublicKey()` with a stored coin public key. That check is not an
+authorization: `ownPublicKey()` is a value the caller supplies to its own proof, not bound to the wallet
+that signs the transaction, so anyone could write to those deployments. Do not use them.
+
+- **Deploying:** the CLI uses `MIDNIGHT_UPDATER_SECRET` from `oracle-cli/.env` if set, otherwise it
+  creates a random secret and writes it to `updater-secret-<network>-deploy-<time>.hex` (readable only by
+  you) before deploying. Move it to your secret manager and delete the file.
+- **Writing:** the feeder and the CLI need the secret as `MIDNIGHT_UPDATER_SECRET` (64 hex characters).
+  Without it the CLI can join and read, but not write. On joining, the CLI says whether the secret
+  matches the contract.
+- **Rotating:** "Change the oracle updater" in the CLI creates a new secret, writes it to a file and
+  hands the role to it. The old secret stops working at once, so update the feeder right after.
+- **Maintenance authority:** deploying also creates the contract's maintenance authority key, which can
+  replace or remove verifier keys. The CLI keeps it in its private state database, `midnight-level-db`
+  in the directory the CLI was started from. Back that directory up with the password in
+  `oracle-cli/src/config.ts`.
+- **Retiring a deployment:** "Disable writes on a retired oracle contract" removes the verifier keys of
+  the write circuits with the maintenance authority. The contract stays readable, its values stop
+  changing, and nobody can write to it again.
+
 ## Important notes
+
+- Timestamps only move forward: a write whose timestamp is not newer than the stored one for its key is
+  skipped (without failing the transaction), so old values cannot be written back over newer ones. A
+  timestamp in the future therefore blocks further updates of that key until that time; writers must
+  use a correct clock.
 
 - We highly recommend to use different admin accounts for every oracle smart contract you deploy.
 - Key/value oracle batch update size is fixed (10 entries), because Compact language doesn't support dynamic vectors as circuit arguments at the moment of this writing.

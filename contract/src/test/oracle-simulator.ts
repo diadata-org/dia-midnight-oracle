@@ -1,84 +1,97 @@
 import {
   type CircuitContext,
-  sampleContractAddress,
-  createConstructorContext,
+  type CoinPublicKey,
   createCircuitContext,
-  CoinPublicKey,
-  encodeCoinPublicKey,
-  decodeCoinPublicKey
+  createConstructorContext,
+  decodeCoinPublicKey,
+  sampleContractAddress
 } from "@midnight-ntwrk/compact-runtime";
-import { Contract, ledger, type OracleValue } from "../managed/oracle/contract/index.js";
 import crypto from "node:crypto";
-import { witnesses, type OraclePrivateState } from "../witnesses";
+import { Contract, ledger, type OracleValue } from "../managed/oracle/contract/index.js";
+import { createWitnesses, type OraclePrivateState, updaterCommitment } from "../witnesses";
 
-export function generateCoinPublicKey(): CoinPublicKey {
-  const buf = crypto.randomBytes(32);
-  const pk = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-  return decodeCoinPublicKey(pk);
+export function randomSecret(): Uint8Array {
+  return new Uint8Array(crypto.randomBytes(32));
 }
 
+export function randomCoinPublicKey(): CoinPublicKey {
+  return decodeCoinPublicKey(new Uint8Array(crypto.randomBytes(32)));
+}
+
+/**
+ * Runs the oracle's circuits locally against one ledger state. Each caller is an app holding some
+ * secret (or none) and reporting some coin public key; both can be switched with `as`.
+ */
 export class OracleSimulator {
-  readonly contract = new Contract<OraclePrivateState>(witnesses);
+  #context: CircuitContext<OraclePrivateState>;
+  #contract: Contract<OraclePrivateState>;
 
-  #circuitContext: CircuitContext<OraclePrivateState>;
+  private constructor(
+    context: CircuitContext<OraclePrivateState>,
+    contract: Contract<OraclePrivateState>
+  ) {
+    this.#context = context;
+    this.#contract = contract;
+  }
 
-  constructor(coinPublicKey: CoinPublicKey) {
+  static async deploy(updaterSecret: Uint8Array, deployer: CoinPublicKey = randomCoinPublicKey()) {
+    const contract = new Contract<OraclePrivateState>(createWitnesses(updaterSecret));
     const { currentPrivateState, currentContractState, currentZswapLocalState } =
-      this.contract.initialState(createConstructorContext({}, coinPublicKey));
-
-    this.#circuitContext = createCircuitContext<OraclePrivateState>(
-      sampleContractAddress(),
-      currentZswapLocalState,
-      currentContractState,
-      currentPrivateState
-    );
+      await contract.initialState(
+        createConstructorContext({}, deployer),
+        updaterCommitment(updaterSecret)
+      );
+    const context = createCircuitContext<OraclePrivateState>({
+      circuitId: "set_value",
+      contractAddress: sampleContractAddress(),
+      coinPublicKeyOrZswapState: currentZswapLocalState,
+      contractState: currentContractState,
+      privateState: currentPrivateState
+    });
+    return new OracleSimulator(context, contract);
   }
 
-  getLedger() {
-    return ledger(this.#circuitContext.currentQueryContext.state);
-  }
-
-  getPrivateState() {
-    return this.#circuitContext.currentPrivateState;
-  }
-
-  as(coinPublicKey: CoinPublicKey) {
-    const encodedPk = { bytes: encodeCoinPublicKey(coinPublicKey) };
-    this.#circuitContext.currentZswapLocalState.coinPublicKey = encodedPk;
+  /** Continue as an app holding `secret` (undefined: no secret), optionally reporting `coinPublicKey`. */
+  as(secret: Uint8Array | undefined, coinPublicKey?: CoinPublicKey) {
+    this.#contract = new Contract<OraclePrivateState>(createWitnesses(secret));
+    if (coinPublicKey !== undefined) {
+      this.#context = createCircuitContext<OraclePrivateState>({
+        circuitId: "set_value",
+        contractAddress: this.#context.callContext.contractAddress,
+        coinPublicKeyOrZswapState: coinPublicKey,
+        contractState: this.#context.callContext.currentQueryContext.state,
+        privateState: {}
+      });
+    }
     return this;
   }
 
-  getValue(key: string) {
-    return this.contract.circuits.get_value(this.#circuitContext, key).result;
+  getLedger() {
+    return ledger(this.#context.callContext.currentQueryContext.state);
   }
 
-  setValue(key: string, value: OracleValue) {
-    this.#circuitContext = this.contract.impureCircuits.set_value(
-      this.#circuitContext,
-      key,
-      value
+  async getValue(key: string) {
+    return (await this.#contract.circuits.get_value(this.#context, key)).result;
+  }
+
+  async setValue(key: string, value: OracleValue) {
+    this.#context = (
+      await this.#contract.impureCircuits.set_value(this.#context, key, value)
     ).context;
     return this.getLedger();
   }
 
-  setMultipleValues(batch: [string, OracleValue][]) {
-    this.#circuitContext = this.contract.impureCircuits.set_multiple_values(
-      this.#circuitContext,
-      batch
+  async setMultipleValues(batch: [string, OracleValue][]) {
+    this.#context = (
+      await this.#contract.impureCircuits.set_multiple_values(this.#context, batch)
     ).context;
     return this.getLedger();
   }
 
-  changeOracleUpdater(newOracleUpdater: CoinPublicKey) {
-    const coinPublicKey = {
-      bytes: encodeCoinPublicKey(newOracleUpdater)
-    };
-
-    this.#circuitContext = this.contract.impureCircuits.change_oracle_updater(
-      this.#circuitContext,
-      coinPublicKey
+  async changeOracleUpdater(newCommitment: Uint8Array) {
+    this.#context = (
+      await this.#contract.impureCircuits.change_oracle_updater(this.#context, newCommitment)
     ).context;
-
     return this.getLedger();
   }
 }

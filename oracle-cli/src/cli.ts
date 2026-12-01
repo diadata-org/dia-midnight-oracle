@@ -4,6 +4,9 @@ import { createKeystore } from '@midnight-ntwrk/wallet-sdk-unshielded-wallet';
 import dotenv from 'dotenv';
 import { stdin as input, stdout as output } from 'node:process';
 import { createInterface, type Interface } from 'node:readline/promises';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { parseUpdaterSecret, toHex, updaterCommitment } from '@dia/midnight-oracle-contract';
 import { type Logger } from 'pino';
 import { type StartedDockerComposeEnvironment, type DockerComposeEnvironment } from 'testcontainers';
 import { type OracleProviders, type DeployedOracleContract, type WalletKeys } from './common-types';
@@ -26,30 +29,82 @@ const DEPLOY_OR_JOIN_QUESTION = `
 You can do one of the following:
   1. Deploy a new oracle contract
   2. Join an existing oracle contract
-  3. Exit
+  3. Disable writes on a retired oracle contract (maintenance authority)
+  4. Exit
 Which would you like to do? `;
 
 const MAIN_LOOP_QUESTION = `
 You can do one of the following:
   1. Insert/Update oracle value
   2. Query oracle value stored at <key>
-  3. Exit
+  3. Change the oracle updater (new secret)
+  4. Exit
 Which would you like to do? `;
+
+/** The updater secret of this session, from MIDNIGHT_UPDATER_SECRET (64 hex characters). */
+function updaterSecretFromEnv(): Uint8Array | undefined {
+  const value = process.env.MIDNIGHT_UPDATER_SECRET?.trim();
+  return value ? parseUpdaterSecret(value) : undefined;
+}
+
+/**
+ * Creates a random updater secret and writes it to a file readable only by the current user, before
+ * it is used, so it is not lost if the CLI stops halfway. Anyone holding it can write to the oracle.
+ */
+function createUpdaterSecret(config: Config, purpose: string): Uint8Array {
+  const secret = api.randomBytes(32);
+  const file = path.resolve(`updater-secret-${config.networkId}-${purpose}-${Date.now()}.hex`);
+  fs.writeFileSync(file, `${toHex(secret)}\n`, { mode: 0o600, flag: 'wx' });
+  logger.info(
+    `Wrote a new oracle updater secret to ${file}. Store it in your secret manager and set it as ` +
+      'MIDNIGHT_UPDATER_SECRET for the feeder and this CLI, then delete the file. Anyone holding it can ' +
+      `write to the oracle. Commitment stored on chain: ${toHex(updaterCommitment(secret))}`,
+  );
+  return secret;
+}
 
 async function join(providers: OracleProviders, rli: Interface): Promise<DeployedOracleContract> {
   const contractAddress = await rli.question('What is the contract address (in hex)? ');
-  return api.joinContract(providers, contractAddress);
+  return api.joinContract(providers, contractAddress, updaterSecretFromEnv());
 }
 
-async function deployOrJoin(providers: OracleProviders, rli: Interface): Promise<DeployedOracleContract | null> {
+async function deployNew(providers: OracleProviders, config: Config): Promise<DeployedOracleContract> {
+  const fromEnv = updaterSecretFromEnv();
+  if (fromEnv !== undefined) {
+    logger.info('Deploying with the updater secret from MIDNIGHT_UPDATER_SECRET.');
+  }
+  return api.deploy(providers, fromEnv ?? createUpdaterSecret(config, 'deploy'));
+}
+
+async function retire(providers: OracleProviders, rli: Interface): Promise<void> {
+  const contractAddress = (await rli.question('Address of the contract to retire (in hex)? ')).trim();
+  const confirm = await rli.question(
+    `This permanently removes set_value, set_multiple_values and change_oracle_updater from ${contractAddress}: ` +
+      'nobody, including the feeder, can write to it again. Type "retire" to continue: ',
+  );
+  if (confirm.trim() !== 'retire') {
+    logger.info('Not retired.');
+    return;
+  }
+  await api.disableWrites(providers, contractAddress);
+}
+
+async function deployOrJoin(
+  providers: OracleProviders,
+  rli: Interface,
+  config: Config,
+): Promise<DeployedOracleContract | null> {
   while (true) {
     const choice = await rli.question(DEPLOY_OR_JOIN_QUESTION);
     switch (choice) {
       case '1':
-        return api.deploy(providers, {});
+        return deployNew(providers, config);
       case '2':
         return join(providers, rli);
       case '3':
+        await retire(providers, rli);
+        break;
+      case '4':
         logger.info('Exiting...');
         return null;
       default:
@@ -58,8 +113,8 @@ async function deployOrJoin(providers: OracleProviders, rli: Interface): Promise
   }
 }
 
-async function mainLoop(providers: OracleProviders, rli: Interface): Promise<void> {
-  const oracleContract = await deployOrJoin(providers, rli);
+async function mainLoop(providers: OracleProviders, rli: Interface, config: Config): Promise<void> {
+  const oracleContract = await deployOrJoin(providers, rli, config);
   if (oracleContract === null) {
     return;
   }
@@ -78,7 +133,16 @@ async function mainLoop(providers: OracleProviders, rli: Interface): Promise<voi
         key = await rli.question('\nKey: ');
         await api.displayOracleValue(providers, oracleContract, key);
         break;
-      case '3':
+      case '3': {
+        const newSecret = createUpdaterSecret(config, 'rotate');
+        await api.changeOracleUpdater(oracleContract, updaterCommitment(newSecret));
+        logger.info(
+          'The updater is now the new secret. Update MIDNIGHT_UPDATER_SECRET for the feeder and restart ' +
+            'this CLI with it before writing again.',
+        );
+        return;
+      }
+      case '4':
         logger.info('Exiting...');
         return;
       default:
@@ -111,7 +175,7 @@ async function buildWallet(
 }
 
 // Same tree positions as before (account 0, address index 0; Zswap, NightExternal and Dust roles),
-// so the wallet, its DUST and the contract's `oracle_updater` key are unchanged by the upgrade.
+// so the wallet and its DUST are unchanged by the upgrade.
 function deriveAllKeys(masterSeed: Uint8Array, networkId: string): WalletKeys {
   const seeds = WalletSeeds.fromMasterSeed(masterSeed);
   return {
@@ -159,7 +223,7 @@ export async function run(config: Config, _logger: Logger, dockerEnv?: DockerCom
   try {
     if (built !== null && wallet !== null) {
       const providers = await api.configureProviders(wallet, built.keys, config);
-      await mainLoop(providers, rli);
+      await mainLoop(providers, rli, config);
     }
   } catch (e) {
     if (e instanceof Error) {

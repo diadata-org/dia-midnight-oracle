@@ -1,11 +1,18 @@
 /* eslint-disable @typescript-eslint/no-unsafe-assignment */
 /* eslint-disable @typescript-eslint/no-unsafe-member-access */
-import { encodeCoinPublicKey, type CoinPublicKey, type ContractAddress } from '@midnight-ntwrk/compact-runtime';
-import { Oracle, type OraclePrivateState, ContractStateValue } from '@dia/midnight-oracle-contract';
+import { type ContractAddress } from '@midnight-ntwrk/compact-runtime';
+import {
+  Oracle,
+  type OraclePrivateState,
+  ContractStateValue,
+  createWitnesses,
+  toHex,
+  updaterCommitment,
+} from '@dia/midnight-oracle-contract';
 import { loadLedgerEra } from '@midnight-ntwrk/midnight-js-protocol';
 import { nativeToken } from '@midnightntwrk/ledger-v9';
 import { CompiledContract } from '@midnight-ntwrk/compact-js';
-import { deployContract, findDeployedContract } from '@midnight-ntwrk/midnight-js-contracts';
+import { deployContract, findDeployedContract, submitRemoveVerifierKeyTx } from '@midnight-ntwrk/midnight-js-contracts';
 import { httpClientProofProvider } from '@midnight-ntwrk/midnight-js-http-client-proof-provider';
 import { indexerPublicDataProvider } from '@midnight-ntwrk/midnight-js-indexer-public-data-provider';
 import { NodeZkConfigProvider } from '@midnight-ntwrk/midnight-js-node-zk-config-provider';
@@ -79,37 +86,101 @@ export async function getOracleLedgerState(
   return Oracle.ledger(ContractStateValue.decode(encoded as Parameters<typeof ContractStateValue.decode>[0]));
 }
 
-export const compiledOracleContract = CompiledContract.make('Oracle', Oracle.Contract).pipe(
-  CompiledContract.withVacantWitnesses,
-  CompiledContract.withCompiledFileAssets(contractConfig.zkConfigPath),
-);
+/**
+ * The compiled oracle, with the updater secret handed to its `updater_secret` witness. Without a
+ * secret the contract can only be read; writes fail before anything is proven.
+ */
+export function compiledOracleContract(updaterSecret?: Uint8Array) {
+  return CompiledContract.make('Oracle', Oracle.Contract).pipe(
+    CompiledContract.withWitnesses(createWitnesses(updaterSecret)),
+    CompiledContract.withCompiledFileAssets(contractConfig.zkConfigPath),
+  );
+}
 
 export async function joinContract(
   providers: OracleProviders,
   contractAddress: string,
+  updaterSecret?: Uint8Array,
 ): Promise<DeployedOracleContract> {
   const oracleContract = await findDeployedContract(providers, {
     contractAddress,
-    compiledContract: compiledOracleContract,
+    compiledContract: compiledOracleContract(updaterSecret),
     privateStateId: OraclePrivateStateId,
     initialPrivateState: {},
   });
   logger.info(`Joined contract at address: ${oracleContract.deployTxData.public.contractAddress}`);
+  await checkUpdaterSecret(providers, oracleContract.deployTxData.public.contractAddress, updaterSecret);
   return oracleContract;
 }
 
+/** Deploys the oracle with the commitment of `updaterSecret` as its updater. */
 export async function deploy(
   providers: OracleProviders,
-  privateState: OraclePrivateState,
+  updaterSecret: Uint8Array,
+  privateState: OraclePrivateState = {},
 ): Promise<DeployedOracleContract> {
-  logger.info('Deploying oracle contract...');
+  const commitment = updaterCommitment(updaterSecret);
+  logger.info(`Deploying oracle contract with updater commitment ${toHex(commitment)}...`);
   const oracleContract = await deployContract(providers, {
-    compiledContract: compiledOracleContract,
+    compiledContract: compiledOracleContract(updaterSecret),
     privateStateId: OraclePrivateStateId,
     initialPrivateState: privateState,
+    args: [commitment],
   });
-  logger.info(`Deployed contract at address: ${oracleContract.deployTxData.public.contractAddress}`);
+  const contractAddress = oracleContract.deployTxData.public.contractAddress;
+  logger.info(`Deployed contract at address: ${contractAddress}`);
+  logger.info(
+    "Back up this CLI's private state database (midnight-level-db in the directory the CLI was started " +
+      'from): it holds the maintenance authority key of the new contract.',
+  );
   return oracleContract;
+}
+
+/**
+ * Logs whether `updaterSecret` matches the contract's `updater_commitment`, so a wrong secret shows
+ * up when joining rather than as a failed write. Returns true when it matches.
+ */
+export async function checkUpdaterSecret(
+  providers: OracleProviders,
+  contractAddress: ContractAddress,
+  updaterSecret?: Uint8Array,
+): Promise<boolean> {
+  const state = await getOracleLedgerState(providers, contractAddress);
+  if (!state) {
+    return false;
+  }
+  if (updaterSecret === undefined) {
+    logger.info('No MIDNIGHT_UPDATER_SECRET set: this session can read the oracle but not write to it.');
+    return false;
+  }
+  if (toHex(updaterCommitment(updaterSecret)) !== toHex(state.updater_commitment)) {
+    logger.warn(
+      'MIDNIGHT_UPDATER_SECRET does not match the updater of this contract: writes will be rejected ' +
+        `(contract commitment ${toHex(state.updater_commitment)}).`,
+    );
+    return false;
+  }
+  logger.info('MIDNIGHT_UPDATER_SECRET matches the updater of this contract.');
+  return true;
+}
+
+// The circuits that write to the oracle. Removing their verifier keys leaves the contract readable
+// but makes every write impossible, for anyone.
+export const WRITE_CIRCUITS = ['set_value', 'set_multiple_values', 'change_oracle_updater'] as const;
+
+/**
+ * Retires an oracle deployment: removes the verifier keys of its write circuits with the contract's
+ * maintenance authority, which must be in this CLI's private state database (it is when this CLI
+ * deployed the contract). `get_value` keeps working, so readers see the last values, which age.
+ */
+export async function disableWrites(providers: OracleProviders, contractAddress: string): Promise<void> {
+  assertIsContractAddress(contractAddress);
+  for (const circuitId of WRITE_CIRCUITS) {
+    logger.info(`Removing the verifier key of ${circuitId} from ${contractAddress}...`);
+    const result = await submitRemoveVerifierKeyTx(providers, compiledOracleContract(), contractAddress, circuitId);
+    logger.info(`Removed ${circuitId}: transaction ${result.public.txId} in block ${result.public.blockHeight}`);
+  }
+  logger.info(`Writes to ${contractAddress} are disabled.`);
 }
 
 export async function setValue(
@@ -133,16 +204,13 @@ export async function setMultipleValues(
   return finalizedTxData.public;
 }
 
+/** Hands the updater role to the holder of the secret behind `newCommitment`. */
 export async function changeOracleUpdater(
   oracleContract: DeployedOracleContract,
-  newOracleUpdater: CoinPublicKey,
+  newCommitment: Uint8Array,
 ): Promise<{ txId: string; blockHeight: number }> {
-  const coinPublicKey = {
-    bytes: encodeCoinPublicKey(newOracleUpdater),
-  };
-
-  logger.info('Changing oracle updater public key...');
-  const finalizedTxData = await oracleContract.callTx.change_oracle_updater(coinPublicKey);
+  logger.info(`Changing the oracle updater to commitment ${toHex(newCommitment)}...`);
+  const finalizedTxData = await oracleContract.callTx.change_oracle_updater(newCommitment);
   logger.info(`Transaction ${finalizedTxData.public.txId} added in block ${finalizedTxData.public.blockHeight}`);
   return finalizedTxData.public;
 }

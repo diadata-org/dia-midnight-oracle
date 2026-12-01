@@ -61,3 +61,6 @@ jspm_packages/
 managed/
 # Local analysis / reference material (not part of the project)
 oracle-cli/.sync-cache
+
+# Oracle updater secrets written by oracle-cli
+updater-secret-*.hex
