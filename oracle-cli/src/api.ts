@@ -39,7 +39,7 @@ import {
   type OracleValue,
   type WalletKeys,
 } from './common-types';
-import { type Config, contractConfig } from './config';
+import { type Config, contractConfig, privateStatePassword } from './config';
 import { levelPrivateStateProvider } from '@midnight-ntwrk/midnight-js-level-private-state-provider';
 import { assertIsContractAddress, createMidnightProviders } from '@midnight-ntwrk/midnight-js-utils';
 import * as fsAsync from 'node:fs/promises';
@@ -504,17 +504,24 @@ export function randomBytes(length: number): Uint8Array {
 // and passes it on to the wallet when balancing.
 const TX_TTL_MS = 60 * 60 * 1000;
 
-export function configureProviders(wallet: WalletFacade, keys: WalletKeys, config: Config): OracleProviders {
+export async function configureProviders(
+  wallet: WalletFacade,
+  keys: WalletKeys,
+  config: Config,
+): Promise<OracleProviders> {
   const { walletProvider, midnightProvider } = createWalletAndMidnightProvider(wallet, keys);
   // Default integrity mode ('require'): Compact 0.36 writes an integrity manifest next to the keys, so
   // every key and ZKIR is checked against it before use.
   const zkConfigProvider = new NodeZkConfigProvider<OracleCircuits>(contractConfig.zkConfigPath);
+  const password = privateStatePassword();
+  const privateStateProvider = levelPrivateStateProvider<typeof OraclePrivateStateId>({
+    privateStateStoreName: contractConfig.privateStateStoreName,
+    privateStoragePasswordProvider: () => password,
+    accountId: contractConfig.accountId,
+  });
+  await reencryptPrivateState(privateStateProvider, password);
   return createMidnightProviders({
-    privateStateProvider: levelPrivateStateProvider<typeof OraclePrivateStateId>({
-      privateStateStoreName: contractConfig.privateStateStoreName,
-      privateStoragePasswordProvider: () => contractConfig.privateStoragePassword,
-      accountId: contractConfig.accountId,
-    }),
+    privateStateProvider,
     publicDataProvider: indexerPublicDataProvider({ queryURL: config.indexer, subscriptionURL: config.indexerWS }),
     zkConfigProvider,
     proofProvider: httpClientProofProvider({ url: config.proofServer, zkConfigProvider }),
@@ -522,6 +529,34 @@ export function configureProviders(wallet: WalletFacade, keys: WalletKeys, confi
     midnightProvider,
     config: { networkId: config.networkId, ttlSeconds: TX_TTL_MS / 1000 },
   });
+}
+
+/**
+ * Re-encrypts the private state database (private states and maintenance authority keys) from
+ * MIDNIGHT_PRIVATE_STATE_OLD_PASSWORD to the current password, once. Databases written by earlier
+ * versions of this CLI use the old public default password.
+ */
+async function reencryptPrivateState(
+  provider: ReturnType<typeof levelPrivateStateProvider>,
+  password: string,
+): Promise<void> {
+  const oldPassword = process.env.MIDNIGHT_PRIVATE_STATE_OLD_PASSWORD;
+  if (!oldPassword) {
+    return;
+  }
+  logger.info('Re-encrypting the private state database with MIDNIGHT_PRIVATE_STATE_PASSWORD...');
+  const states = await provider.changePassword(
+    () => oldPassword,
+    () => password,
+  );
+  const keys = await provider.changeSigningKeysPassword(
+    () => oldPassword,
+    () => password,
+  );
+  logger.info(
+    `Re-encrypted ${states.entriesMigrated} private state(s) and ${keys.entriesMigrated} maintenance key(s). ` +
+      'Remove MIDNIGHT_PRIVATE_STATE_OLD_PASSWORD now.',
+  );
 }
 
 export function setLogger(_logger: Logger) {

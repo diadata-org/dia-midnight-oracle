@@ -89,9 +89,15 @@ that signs the transaction, so anyone could write to those deployments. Do not u
 - **Rotating:** "Change the oracle updater" in the CLI creates a new secret, writes it to a file and
   hands the role to it. The old secret stops working at once, so update the feeder right after.
 - **Maintenance authority:** deploying also creates the contract's maintenance authority key, which can
-  replace or remove verifier keys. The CLI keeps it in its private state database, `midnight-level-db`
-  in the directory the CLI was started from. Back that directory up with the password in
-  `oracle-cli/src/config.ts`.
+  replace or remove verifier keys, so whoever holds it controls the contract. The CLI keeps it in its
+  private state database, `midnight-level-db` in the directory the CLI was started from, encrypted with
+  `MIDNIGHT_PRIVATE_STATE_PASSWORD` (required). Keep the database and its backups offline, and the
+  password in your secret manager.
+- **Databases from earlier CLI versions** are encrypted with the public password
+  `Oracle-Private-State-Password-1!`. Re-encrypt them once: start the CLI with
+  `MIDNIGHT_PRIVATE_STATE_OLD_PASSWORD=Oracle-Private-State-Password-1!` and your new
+  `MIDNIGHT_PRIVATE_STATE_PASSWORD`, then remove the old one from `.env`. Treat any copy made before
+  that as exposed.
 - **Retiring a deployment:** "Disable writes on a retired oracle contract" removes the verifier keys of
   the write circuits with the maintenance authority. The contract stays readable, its values stop
   changing, and nobody can write to it again.

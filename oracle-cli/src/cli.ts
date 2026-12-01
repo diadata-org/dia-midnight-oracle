@@ -10,7 +10,7 @@ import { parseUpdaterSecret, toHex, updaterCommitment } from '@dia/midnight-orac
 import { type Logger } from 'pino';
 import { type StartedDockerComposeEnvironment, type DockerComposeEnvironment } from 'testcontainers';
 import { type OracleProviders, type DeployedOracleContract, type WalletKeys } from './common-types';
-import { type Config, StandaloneConfig, StandaloneE2EConfig } from './config';
+import { type Config, StandaloneConfig, StandaloneE2EConfig, privateStatePassword } from './config';
 import * as api from './api';
 import { WalletSeeds } from '@midnight-ntwrk/wallet-sdk-hd';
 import * as bip39 from 'bip39';
@@ -209,6 +209,9 @@ export async function run(config: Config, _logger: Logger, dockerEnv?: DockerCom
       config.proofServer = mapContainerPort(env, config.proofServer, 'midnight-dia-oracle-proof-server');
     }
   }
+
+  // Checked before the wallet sync, which can take a long time.
+  privateStatePassword();
 
   const mnemonic = process.env.MIDNIGHT_SEED || '';
 

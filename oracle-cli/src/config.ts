@@ -1,10 +1,34 @@
 import path from 'node:path';
-import { networks } from '@midnight-ntwrk/midnight-js-utils';
+import { networks, validatePassword } from '@midnight-ntwrk/midnight-js-utils';
 export const currentDir = path.resolve(new URL(import.meta.url).pathname, '..');
+
+// The password every version of this CLI used before MIDNIGHT_PRIVATE_STATE_PASSWORD. It is public, so
+// a database still encrypted with it gives away the maintenance authority key of every contract the
+// CLI deployed. Only used to re-encrypt such a database (MIDNIGHT_PRIVATE_STATE_OLD_PASSWORD).
+export const LEGACY_PRIVATE_STATE_PASSWORD = 'Oracle-Private-State-Password-1!';
+
+/**
+ * The password of the CLI's private state database (midnight-level-db), which holds the maintenance
+ * authority keys of the contracts this CLI deployed. Read from MIDNIGHT_PRIVATE_STATE_PASSWORD; there
+ * is deliberately no default.
+ */
+export function privateStatePassword(): string {
+  const password = process.env.MIDNIGHT_PRIVATE_STATE_PASSWORD ?? '';
+  if (!password) {
+    throw new Error(
+      'Set MIDNIGHT_PRIVATE_STATE_PASSWORD: it encrypts the maintenance authority keys in midnight-level-db ' +
+        '(at least 16 characters, 3 of upper case, lower case, digits and symbols, no runs like 1234).',
+    );
+  }
+  if (password === LEGACY_PRIVATE_STATE_PASSWORD) {
+    throw new Error('MIDNIGHT_PRIVATE_STATE_PASSWORD must not be the old public default password.');
+  }
+  validatePassword(password);
+  return password;
+}
 
 export const contractConfig = {
   privateStateStoreName: 'oracle-private-state',
-  privateStoragePassword: 'Oracle-Private-State-Password-1!',
   accountId: 'oracle-cli',
   zkConfigPath: path.resolve(currentDir, '..', '..', 'contract', 'src', 'managed', 'oracle'),
 };
