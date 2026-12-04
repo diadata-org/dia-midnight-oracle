@@ -29,7 +29,7 @@ const DEPLOY_OR_JOIN_QUESTION = `
 You can do one of the following:
   1. Deploy a new oracle contract
   2. Join an existing oracle contract
-  3. Disable writes on a retired oracle contract (maintenance authority)
+  3. Retire an oracle contract: remove all its circuits (maintenance authority)
   4. Exit
 Which would you like to do? `;
 
@@ -79,14 +79,15 @@ async function deployNew(providers: OracleProviders, config: Config): Promise<De
 async function retire(providers: OracleProviders, rli: Interface): Promise<void> {
   const contractAddress = (await rli.question('Address of the contract to retire (in hex)? ')).trim();
   const confirm = await rli.question(
-    `This permanently removes set_value, set_multiple_values and change_oracle_updater from ${contractAddress}: ` +
-      'nobody, including the feeder, can write to it again. Type "retire" to continue: ',
+    `This permanently removes set_value, set_multiple_values, change_oracle_updater and get_value from ` +
+      `${contractAddress}: nobody, including the feeder, can write to it again, and contracts reading it fail. ` +
+      'Type "retire" to continue: ',
   );
   if (confirm.trim() !== 'retire') {
     logger.info('Not retired.');
     return;
   }
-  await api.disableWrites(providers, contractAddress);
+  await api.retireContract(providers, contractAddress);
 }
 
 async function deployOrJoin(

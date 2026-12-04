@@ -98,9 +98,10 @@ that signs the transaction, so anyone could write to those deployments. Do not u
   `MIDNIGHT_PRIVATE_STATE_OLD_PASSWORD=Oracle-Private-State-Password-1!` and your new
   `MIDNIGHT_PRIVATE_STATE_PASSWORD`, then remove the old one from `.env`. Treat any copy made before
   that as exposed.
-- **Retiring a deployment:** "Disable writes on a retired oracle contract" removes the verifier keys of
-  the write circuits with the maintenance authority. The contract stays readable, its values stop
-  changing, and nobody can write to it again.
+- **Retiring a deployment:** "Retire an oracle contract" removes the verifier keys of all its circuits
+  with the maintenance authority: first the write circuits, then `get_value`. Nobody can write to it
+  again, and contracts that call `get_value` on it fail instead of reading its last values. Those
+  values stay visible in the chain state.
 
 ## Important notes
 

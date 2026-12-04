@@ -164,23 +164,26 @@ export async function checkUpdaterSecret(
   return true;
 }
 
-// The circuits that write to the oracle. Removing their verifier keys leaves the contract readable
-// but makes every write impossible, for anyone.
-export const WRITE_CIRCUITS = ['set_value', 'set_multiple_values', 'change_oracle_updater'] as const;
+// The circuits that write to the oracle, then `get_value`. Removing the write circuits' verifier
+// keys makes every write impossible; removing `get_value`'s makes cross-contract reads fail instead of
+// returning the last, ageing values. Reads go last, so a retirement that stops halfway still has writes
+// disabled.
+export const RETIRE_CIRCUITS = ['set_value', 'set_multiple_values', 'change_oracle_updater', 'get_value'] as const;
 
 /**
- * Retires an oracle deployment: removes the verifier keys of its write circuits with the contract's
+ * Retires an oracle deployment: removes the verifier keys of all its circuits with the contract's
  * maintenance authority, which must be in this CLI's private state database (it is when this CLI
- * deployed the contract). `get_value` keeps working, so readers see the last values, which age.
+ * deployed the contract). Afterwards nobody can write to it and contracts calling `get_value` fail;
+ * its last values stay readable from the chain state.
  */
-export async function disableWrites(providers: OracleProviders, contractAddress: string): Promise<void> {
+export async function retireContract(providers: OracleProviders, contractAddress: string): Promise<void> {
   assertIsContractAddress(contractAddress);
-  for (const circuitId of WRITE_CIRCUITS) {
+  for (const circuitId of RETIRE_CIRCUITS) {
     logger.info(`Removing the verifier key of ${circuitId} from ${contractAddress}...`);
     const result = await submitRemoveVerifierKeyTx(providers, compiledOracleContract(), contractAddress, circuitId);
     logger.info(`Removed ${circuitId}: transaction ${result.public.txId} in block ${result.public.blockHeight}`);
   }
-  logger.info(`Writes to ${contractAddress} are disabled.`);
+  logger.info(`${contractAddress} is retired: no circuit of it can be called any more.`);
 }
 
 export async function setValue(
