@@ -419,6 +419,13 @@ export async function run(config: Config, _logger: Logger, dockerEnv?: DockerCom
   } catch (e) {
     if (e instanceof Error) {
       logger.error(`Found error '${e.message}'`);
+      // Midnight.js puts the provider's own failure (e.g. why the wallet could not balance) on `cause`.
+      for (let cause: unknown = e.cause, depth = 0; cause != null && depth < 8; depth++) {
+        const c = cause as { message?: unknown; _tag?: unknown; cause?: unknown };
+        const text = typeof c.message === 'string' ? c.message : typeof c._tag === 'string' ? c._tag : String(cause);
+        logger.error(`  caused by: ${text}`);
+        cause = c.cause;
+      }
       logger.info('Exiting...');
       logger.debug(`${e.stack}`);
     } else {
