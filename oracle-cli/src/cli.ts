@@ -340,7 +340,7 @@ async function mainLoop(providers: OracleProviders, rli: Interface, config: Conf
         break;
       case '7': {
         const seconds = BigInt((await rli.question('\nNew writer clock limit in seconds (1 to 86400): ')).trim());
-        await api.setMaxClockAhead(oracleContract, seconds);
+        await api.setMaxClockAhead(providers, oracleContract, seconds);
         logger.info('Done. Have the committee close the clock-limit window again.');
         break;
       }

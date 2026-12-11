@@ -13,7 +13,7 @@ import { loadLedgerEra } from '@midnight-ntwrk/midnight-js-protocol';
 import { nativeToken } from '@midnightntwrk/ledger-v9';
 import { CompiledContract } from '@midnight-ntwrk/compact-js';
 import { findDeployedContract, submitRemoveVerifierKeyTx } from '@midnight-ntwrk/midnight-js-contracts';
-import { deployWithCommittee, readOperations } from './maintenance';
+import { deployWithCommittee, readContractState, readOperations } from './maintenance';
 import { httpClientProofProvider } from '@midnight-ntwrk/midnight-js-http-client-proof-provider';
 import { indexerPublicDataProvider } from '@midnight-ntwrk/midnight-js-indexer-public-data-provider';
 import { NodeZkConfigProvider } from '@midnight-ntwrk/midnight-js-node-zk-config-provider';
@@ -98,12 +98,38 @@ export function compiledOracleContract(updaterSecret?: Uint8Array) {
   );
 }
 
+/**
+ * Circuits whose verifier key is normally absent on chain on purpose. The committee removes the key of
+ * set_max_clock_ahead after deploying and inserts it only while the clock limit is being changed.
+ */
+export const WINDOW_CIRCUITS: readonly string[] = ['set_max_clock_ahead'];
+
+/**
+ * findDeployedContract checks every circuit of the build against the chain and refuses a contract that
+ * has no key for one of them. This hides the window circuits from that check only; every other circuit
+ * must still be on chain with the same key. setMaxClockAhead checks its own key before it is called.
+ */
+export function joinProviders(providers: OracleProviders): OracleProviders {
+  const base = providers.zkConfigProvider;
+  const zkConfigProvider = new Proxy(base, {
+    get(target, prop) {
+      if (prop === 'getVerifierKeys') {
+        return (circuitIds: string[]) =>
+          target.getVerifierKeys(circuitIds.filter((id) => !WINDOW_CIRCUITS.includes(id)) as never);
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+  return { ...providers, zkConfigProvider };
+}
+
 export async function joinContract(
   providers: OracleProviders,
   contractAddress: string,
   updaterSecret?: Uint8Array,
 ): Promise<DeployedOracleContract> {
-  const oracleContract = await findDeployedContract(providers, {
+  const oracleContract = await findDeployedContract(joinProviders(providers), {
     contractAddress,
     compiledContract: compiledOracleContract(updaterSecret),
     privateStateId: OraclePrivateStateId,
@@ -237,7 +263,24 @@ export async function removeValue(oracleContract: DeployedOracleContract, key: s
 }
 
 /** Changes the writer clock limit; the committee must have inserted set_max_clock_ahead's verifier key. */
-export async function setMaxClockAhead(oracleContract: DeployedOracleContract, seconds: bigint): TxResult {
+export async function setMaxClockAhead(
+  providers: OracleProviders,
+  oracleContract: DeployedOracleContract,
+  seconds: bigint,
+): TxResult {
+  const address = oracleContract.deployTxData.public.contractAddress;
+  const state = await readContractState(providers, address);
+  const operation = state.operation('set_max_clock_ahead');
+  if (operation === undefined) {
+    throw new Error(
+      'The clock-limit window is closed: set_max_clock_ahead has no verifier key on chain. ' +
+        'Have the committee open it first (prepare a maintenance update, option 2).',
+    );
+  }
+  const localKey = await providers.zkConfigProvider.getVerifierKey('set_max_clock_ahead' as never);
+  if (Buffer.compare(Buffer.from(operation.verifierKey), Buffer.from(localKey)) !== 0) {
+    throw new Error('The verifier key of set_max_clock_ahead on chain differs from this build.');
+  }
   logger.info(`Setting the writer clock limit to ${seconds} s...`);
   return logTx(await oracleContract.callTx.set_max_clock_ahead(seconds));
 }

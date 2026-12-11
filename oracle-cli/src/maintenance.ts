@@ -72,7 +72,7 @@ export function committeeFromEnv(): { committee: string[]; threshold: number } {
   return { committee, threshold };
 }
 
-async function readContractState(providers: OracleProviders, address: string): Promise<ledger.ContractState> {
+export async function readContractState(providers: OracleProviders, address: string): Promise<ledger.ContractState> {
   assertIsContractAddress(address);
   const read = await providers.publicDataProvider.queryContractState(address);
   if (read == null) {
