@@ -101,6 +101,73 @@ async function submitIntent(providers: OracleProviders, networkId: string, inten
   return submitTx(providers as never, { unprovenTx: LedgerTransaction.seal('v9', 'Unproven', tx) });
 }
 
+async function buildCommitteeDeploy(
+  providers: OracleProviders,
+  compiledContract: unknown,
+  commitment: Uint8Array,
+  committee: string[],
+  threshold: number,
+  maxClockAheadS: bigint,
+): Promise<ledger.ContractDeploy> {
+  const unproven = await createUnprovenDeployTx(
+    providers as never,
+    {
+      compiledContract,
+      args: [commitment, maxClockAheadS],
+      initialPrivateState: {},
+      // Required by Midnight.js; replaced by the committee below and never stored.
+      signingKey: ledger.sampleSigningKey(),
+    } as never,
+  );
+  const state = (unproven.public.initialContractState as any).deserialize({
+    v9: ledger.ContractState,
+  }) as ledger.ContractState;
+  state.maintenanceAuthority = new ledger.ContractMaintenanceAuthority(committee.map(vk), threshold, 0n);
+  return new ledger.ContractDeploy(state);
+}
+
+/**
+ * Computes the fee of deploying the oracle with this committee under the network's current ledger
+ * parameters, without submitting anything. The parameters are read along with the state of any
+ * existing contract (`referenceContract`). Paying the fee adds a DUST spend, which costs a little more.
+ */
+export async function estimateDeployFee(
+  providers: OracleProviders,
+  networkId: string,
+  compiledContract: unknown,
+  committee: string[],
+  threshold: number,
+  maxClockAheadS: bigint,
+  referenceContract: string,
+): Promise<bigint> {
+  assertIsContractAddress(referenceContract);
+  const read = await providers.publicDataProvider.queryContractState(referenceContract);
+  if (read == null) {
+    throw new Error(`There is no contract at ${referenceContract} to read the ledger parameters with`);
+  }
+  const params = (read as any).ledgerParameters.deserialize({ v9: ledger.LedgerParameters }) as ledger.LedgerParameters;
+  const deploy = await buildCommitteeDeploy(
+    providers,
+    compiledContract,
+    new Uint8Array(32),
+    committee,
+    threshold,
+    maxClockAheadS,
+  );
+  const tx = ledger.Transaction.fromParts(
+    networkId,
+    undefined,
+    undefined,
+    ledger.Intent.new(new Date(Date.now() + TTL_MS)).addDeploy(deploy),
+  );
+  const fee = tx.fees(params);
+  logger.info(
+    `Deploy fee under the current ledger parameters: ${Number(fee) / 1e15} DUST (${fee} specks), plus a little ` +
+      'for the DUST spend that pays it. Compare with "DUST available for fees" above.',
+  );
+  return fee;
+}
+
 /**
  * Deploys the oracle with a k-of-n maintenance committee instead of Midnight.js's single key. No
  * maintenance key is created or stored on this machine.
@@ -120,21 +187,14 @@ export async function deployWithCommittee(
     `Deploying the oracle with updater commitment ${toHex(commitment)}, writer clock limit ${maxClockAheadS} s and ` +
       `a ${threshold}-of-${committee.length} maintenance committee: ${committee.join(', ')}`,
   );
-  const unproven = await createUnprovenDeployTx(
-    providers as never,
-    {
-      compiledContract,
-      args: [commitment, maxClockAheadS],
-      initialPrivateState: {},
-      // Required by Midnight.js; replaced by the committee below and never stored.
-      signingKey: ledger.sampleSigningKey(),
-    } as never,
+  const deploy = await buildCommitteeDeploy(
+    providers,
+    compiledContract,
+    commitment,
+    committee,
+    threshold,
+    maxClockAheadS,
   );
-  const state = (unproven.public.initialContractState as any).deserialize({
-    v9: ledger.ContractState,
-  }) as ledger.ContractState;
-  state.maintenanceAuthority = new ledger.ContractMaintenanceAuthority(committee.map(vk), threshold, 0n);
-  const deploy = new ledger.ContractDeploy(state);
   const result = await submitIntent(
     providers,
     networkId,

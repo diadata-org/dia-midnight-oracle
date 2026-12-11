@@ -35,7 +35,8 @@ You can do one of the following:
   5. Maintenance: show a contract's maintenance authority
   6. Retire a single-key contract: remove all its circuits (key in this CLI's database)
   7. Freeze a retired single-key contract: replace its authority with the burn key
-  8. Exit
+  8. Estimate the deploy fee (submits nothing)
+  9. Exit
 Which would you like to do? `;
 
 const MAINTENANCE_UPDATE_QUESTION = `
@@ -268,7 +269,21 @@ async function deployOrJoin(
       case '7':
         await freeze(providers, rli, config);
         break;
-      case '8':
+      case '8': {
+        const { committee, threshold } = maintenance.committeeFromEnv();
+        const reference = await askAddress(rli, 'Any existing contract address, to read the ledger parameters with? ');
+        await maintenance.estimateDeployFee(
+          providers,
+          config.networkId,
+          api.compiledOracleContract(),
+          committee,
+          threshold,
+          maintenance.maxClockAheadFromEnv(),
+          reference,
+        );
+        break;
+      }
+      case '9':
         logger.info('Exiting...');
         return null;
       default:
