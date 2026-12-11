@@ -43,7 +43,7 @@ npm run compact --workspace contract && npm run build --workspace contract
 To run unit tests for the oracle contract:
 
 ```sh
-npm run test
+npm test --workspace contract
 ```
 
 ## Deployment
@@ -119,9 +119,11 @@ The maintenance authority can replace or remove the contract's verifier keys, so
 contract. New deployments get a k-of-n committee of Schnorr keys instead of a single key: an update
 needs signatures from k different members, each made on the member's own device.
 
-- **Members** create their key offline and send only the public key to the coordinator:
-  `npm run maintenance-signer --workspace oracle-cli -- keygen member.key`. Keep `member.key` offline
-  and backed up.
+- **Members** create their key on their own device and send only the public key to the coordinator.
+  The signer needs Node.js 22 and `npm ci` in this repository, but no Compact compiler, contract build,
+  wallet or network: `npm run maintenance-signer --workspace oracle-cli -- keygen /absolute/path/member.key`
+  (`--workspace` runs it inside `oracle-cli`, so give an absolute path). Keep `member.key` offline and
+  backed up.
 - **Deploying:** set `MIDNIGHT_MAINTENANCE_COMMITTEE` (the public keys, comma-separated) and
   `MIDNIGHT_MAINTENANCE_THRESHOLD` (k) in `oracle-cli/.env`. The CLI refuses a threshold below 2 (0 would
   let anyone change the contract), a threshold not below the committee size (one lost key would lock

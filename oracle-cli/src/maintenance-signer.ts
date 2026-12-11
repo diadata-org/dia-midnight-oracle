@@ -12,7 +12,7 @@
  */
 import * as ledger from '@midnightntwrk/ledger-v9';
 import * as fs from 'node:fs';
-import { readUpdateFile, signUpdate } from './maintenance';
+import { readUpdateFile, signUpdate } from './maintenance-core';
 
 function usage(): never {
   console.error('usage: maintenance-signer keygen <key file> | sign <update file> <key file>');
