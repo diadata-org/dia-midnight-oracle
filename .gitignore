@@ -64,3 +64,6 @@ oracle-cli/.sync-cache
 
 # Oracle updater secrets written by oracle-cli
 updater-secret-*.hex
+
+# Maintenance committee member keys (maintenance-signer keygen)
+*.key

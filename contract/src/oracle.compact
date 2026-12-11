@@ -9,15 +9,22 @@ export struct OracleValue {
 
 // Hash of the updater's secret (see updater_commitment_of). Writes are authorized by proving
 // knowledge of the secret. `ownPublicKey()` is not used: it is a value the caller supplies to its own
-// proof, not bound to the wallet that signs the transaction, so any caller can claim any key.
+// proof, not bound to the wallet that signs the transaction, so any caller could claim any key.
 export ledger updater_commitment: Bytes<32>;
+// A handover proposed by the current updater, waiting for the new updater to accept it.
+export ledger pending_updater_commitment: Maybe<Bytes<32>>;
 export ledger values: Map<Opaque<"string">, OracleValue>;
+// How far (in seconds) a writer's clock may run ahead of the block time. Set at deployment, changed
+// with set_max_clock_ahead.
+export ledger max_clock_ahead_s: Uint<64>;
 
-// The updater secret, supplied by the updater's DApp (oracle-cli, feeder) and never disclosed.
+// The updater secret, supplied by the updater's app (oracle-cli, feeder) and never disclosed.
 witness updater_secret(): Bytes<32>;
 
-constructor(commitment: Bytes<32>) {
+constructor(commitment: Bytes<32>, maxClockAheadS: Uint<64>) {
   updater_commitment = disclose(commitment);
+  pending_updater_commitment = none<Bytes<32>>();
+  set_clock_limit(maxClockAheadS);
 }
 
 export circuit get_value(key: Opaque<"string">): OracleValue {
@@ -27,38 +34,65 @@ export circuit get_value(key: Opaque<"string">): OracleValue {
   return values.lookup(disclose(key));
 }
 
-// Writes only move a key forward in time: an entry whose timestamp is not newer than the stored one is
-// skipped, not rejected, so one stale entry does not fail its batch. A replayed or delayed write can
-// therefore never roll a price back to an older value with an older timestamp.
-export circuit set_value(key: Opaque<"string">, value: OracleValue): [] {
+// Writes carry the writer's clock (`now_s`, Unix seconds). The transaction fails unless that clock is
+// at most max_clock_ahead_s ahead of the block time and every timestamp (Unix milliseconds) is not
+// after it, so no write can carry a timestamp in the future.
+//
+// Timestamps per key only move forward: an entry whose timestamp is not newer than the stored one is
+// skipped, not rejected, so one stale entry does not fail its batch, and a replayed or delayed write
+// cannot put an older value back.
+export circuit set_value(key: Opaque<"string">, value: OracleValue, now_s: Uint<64>): [] {
   assert_oracle_updater();
-  write_if_newer(key, value);
+  assert_writer_clock(now_s);
+  write_if_newer(key, value, now_s);
 }
 
-export circuit set_multiple_values(batch: Vector<10, [Opaque<"string">, OracleValue]>): [] {
+export circuit set_multiple_values(batch: Vector<10, [Opaque<"string">, OracleValue]>, now_s: Uint<64>): [] {
   assert_oracle_updater();
+  assert_writer_clock(now_s);
 
   for (const entry of batch) {
-    write_if_newer(entry[0], entry[1]);
+    write_if_newer(entry[0], entry[1], now_s);
   }
 }
 
-circuit write_if_newer(key: Opaque<"string">, value: OracleValue): [] {
-  const k = disclose(key);
-  const v = disclose(value);
-  if (values.member(k)) {
-    if (values.lookup(k).timestamp < v.timestamp) {
-      values.insert(k, v);
-    }
-  } else {
-    values.insert(k, v);
-  }
-}
-
-// Hands the updater role to the holder of the secret behind `new_commitment`.
-export circuit change_oracle_updater(new_commitment: Bytes<32>): [] {
+// Deletes a key, e.g. a test feed, or a feed to reset; its next write then lands whatever its timestamp.
+export circuit remove_value(key: Opaque<"string">): [] {
   assert_oracle_updater();
-  updater_commitment = disclose(new_commitment);
+  const k = disclose(key);
+  if (values.member(k)) {
+    values.remove(k);
+  }
+}
+
+// Handing the updater role over takes two steps, so a mistyped commitment cannot lock the oracle:
+// the current updater proposes the commitment of the next secret, and the holder of that secret
+// accepts it. Until then the current updater keeps the role and can cancel or replace the proposal.
+export circuit propose_oracle_updater(new_commitment: Bytes<32>): [] {
+  assert_oracle_updater();
+  pending_updater_commitment = some<Bytes<32>>(disclose(new_commitment));
+}
+
+export circuit cancel_oracle_updater_handover(): [] {
+  assert_oracle_updater();
+  pending_updater_commitment = none<Bytes<32>>();
+}
+
+export circuit accept_oracle_updater(): [] {
+  const pending = pending_updater_commitment;
+  assert(pending.is_some, "No updater handover is pending");
+  assert(disclose(updater_commitment_of(updater_secret()) == pending.value),
+         "Caller is not the proposed oracle updater");
+  updater_commitment = pending.value;
+  pending_updater_commitment = none<Bytes<32>>();
+}
+
+// Changes max_clock_ahead_s. Needs the updater secret and the maintenance committee: the committee
+// removes this circuit's verifier key right after deployment and inserts it only while a change is
+// due, so neither can change the limit alone.
+export circuit set_max_clock_ahead(seconds: Uint<64>): [] {
+  assert_oracle_updater();
+  set_clock_limit(seconds);
 }
 
 // The commitment stored for an updater secret. Domain-separated, so the hash of this secret is not
@@ -70,4 +104,31 @@ export pure circuit updater_commitment_of(secret: Bytes<32>): Bytes<32> {
 circuit assert_oracle_updater(): [] {
   assert(disclose(updater_commitment_of(updater_secret()) == updater_commitment),
          "Caller is not the oracle updater");
+}
+
+circuit set_clock_limit(seconds: Uint<64>): [] {
+  const s = disclose(seconds);
+  assert(s > 0 && s <= 86400, "The clock limit must be 1 to 86400 seconds");
+  max_clock_ahead_s = s;
+}
+
+// The writer's clock may run at most max_clock_ahead_s ahead of the block time.
+circuit assert_writer_clock(now_s: Uint<64>): [] {
+  const now = disclose(now_s);
+  const limit = max_clock_ahead_s;
+  assert(now > limit, "Writer clock is not a Unix time");
+  assert(blockTimeGte((now - limit) as Uint<64>), "Writer clock is ahead of the block time");
+}
+
+circuit write_if_newer(key: Opaque<"string">, value: OracleValue, now_s: Uint<64>): [] {
+  const k = disclose(key);
+  const v = disclose(value);
+  assert(v.timestamp < ((disclose(now_s) as Uint<128>) + 1) * 1000, "Timestamp is after the writer clock");
+  if (values.member(k)) {
+    if (values.lookup(k).timestamp < v.timestamp) {
+      values.insert(k, v);
+    }
+  } else {
+    values.insert(k, v);
+  }
 }

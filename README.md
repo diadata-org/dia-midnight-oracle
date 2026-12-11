@@ -71,10 +71,10 @@ npm run start-testnet-remote
 
 ## Updater authorization
 
-Writes (`set_value`, `set_multiple_values`, `change_oracle_updater`) are authorized by a 32-byte updater
-secret. The contract stores only its commitment (`updater_commitment`, a domain-separated
-`persistentHash` of the secret), and a writer proves it knows the secret through the `updater_secret`
-witness, which is never disclosed.
+Writes (`set_value`, `set_multiple_values`, `remove_value`) and the updater handover are authorized by a
+32-byte updater secret. The contract stores only its commitment (`updater_commitment`, a
+domain-separated `persistentHash` of the secret), and a writer proves it knows the secret through the
+`updater_secret` witness, which is never disclosed.
 
 Earlier versions compared `ownPublicKey()` with a stored coin public key. That check is not an
 authorization: `ownPublicKey()` is a value the caller supplies to its own proof, not bound to the wallet
@@ -85,30 +85,78 @@ that signs the transaction, so anyone could write to those deployments. Do not u
   you) before deploying. Move it to your secret manager and delete the file.
 - **Writing:** the feeder and the CLI need the secret as `MIDNIGHT_UPDATER_SECRET` (64 hex characters).
   Without it the CLI can join and read, but not write. On joining, the CLI says whether the secret
-  matches the contract.
-- **Rotating:** "Change the oracle updater" in the CLI creates a new secret, writes it to a file and
-  hands the role to it. The old secret stops working at once, so update the feeder right after.
-- **Maintenance authority:** deploying also creates the contract's maintenance authority key, which can
-  replace or remove verifier keys, so whoever holds it controls the contract. The CLI keeps it in its
-  private state database, `midnight-level-db` in the directory the CLI was started from, encrypted with
-  `MIDNIGHT_PRIVATE_STATE_PASSWORD` (required). Keep the database and its backups offline, and the
-  password in your secret manager.
+  matches the contract, and whether a handover is pending.
+- **Handing over the updater role** takes two steps, so a mistyped commitment cannot lock the oracle:
+  1. "Propose a new oracle updater" creates a new secret, writes it to a file and proposes its
+     commitment. The current secret keeps working; "Cancel the pending updater handover" withdraws it.
+  2. Restart the CLI with the new secret as `MIDNIGHT_UPDATER_SECRET`, join, and "Accept the updater
+     handover". From then on only the new secret works, so switch the feeder to it right away.
+- **Removing a key** ("Remove the value stored at <key>", `remove_value`) deletes a feed, e.g. a test
+  key. Its next write then lands whatever its timestamp, which also resets a feed.
+
+## Timestamps
+
+`timestamp` is the time of the write in Unix milliseconds, and the contract keeps it honest:
+
+- **Not in the future:** every write carries the writer's clock in Unix seconds (`now_s`). The
+  transaction fails if that clock is more than `max_clock_ahead_s` seconds ahead of the block time, or
+  if any timestamp is after it. A wrong clock therefore makes writes fail loudly; it cannot put a timestamp in the
+  future that would make a feed look fresh, or block its later writes.
+- **Only forward:** a write whose timestamp is not newer than the stored one for its key is skipped
+  (without failing the transaction), so old values cannot be written back over newer ones.
+- **The clock limit** (`max_clock_ahead_s`, 1 to 86400 seconds) is set at deployment from
+  `MIDNIGHT_MAX_CLOCK_AHEAD_SECONDS` (default 300). Changing it needs both the maintenance committee and
+  the updater: the circuit that changes it, `set_max_clock_ahead`, only has a verifier key while the
+  committee allows it. The committee removes that key right after deployment ("Close the clock-limit
+  window"). For a change, the committee inserts it ("Open the clock-limit window"), the updater runs
+  "Set the writer clock limit", and the committee closes the window again. Consumers' bundled modules
+  only compare circuits that have a key on chain, so opening and closing the window does not affect
+  them.
+
+## Maintenance authority
+
+The maintenance authority can replace or remove the contract's verifier keys, so it controls the
+contract. New deployments get a k-of-n committee of Schnorr keys instead of a single key: an update
+needs signatures from k different members, each made on the member's own device.
+
+- **Members** create their key offline and send only the public key to the coordinator:
+  `npm run maintenance-signer --workspace oracle-cli -- keygen member.key`. Keep `member.key` offline
+  and backed up.
+- **Deploying:** set `MIDNIGHT_MAINTENANCE_COMMITTEE` (the public keys, comma-separated) and
+  `MIDNIGHT_MAINTENANCE_THRESHOLD` (k) in `oracle-cli/.env`. The CLI refuses a threshold below 2 (0 would
+  let anyone change the contract), a threshold not below the committee size (one lost key would lock
+  the contract for good), and duplicate keys. It checks the committee on chain after deploying.
+- **Changing the contract** ("Maintenance: prepare an update"): the CLI writes an update file for the
+  contract's current counter: closing or opening the clock-limit window, a liveness check (the
+  committee replaces itself, which changes nothing and proves it can sign), a new committee from
+  `.env`, or retiring (removing all verifier keys, `get_value` last). Members sign it offline with
+  `npm run maintenance-signer --workspace oracle-cli -- sign <update file> member.key` and send back the
+  signature file; "Maintenance: submit an update" checks the signatures and submits it. Every applied
+  update increments the counter, so prepare and sign one update at a time.
+- **After deploying,** have the committee close the clock-limit window. That first update also proves
+  the committee can sign; until it lands, don't rely on the committee.
+- "Maintenance: show a contract's maintenance authority" prints the committee, threshold and counter,
+  and the circuits that still have verifier keys.
+
+Contracts deployed by earlier versions have a single maintenance key in the CLI's private state
+database, `midnight-level-db` in the directory the CLI was started from, encrypted with
+`MIDNIGHT_PRIVATE_STATE_PASSWORD` (required):
+
 - **Databases from earlier CLI versions** are encrypted with the public password
   `Oracle-Private-State-Password-1!`. Re-encrypt them once: start the CLI with
   `MIDNIGHT_PRIVATE_STATE_OLD_PASSWORD=Oracle-Private-State-Password-1!` and your new
   `MIDNIGHT_PRIVATE_STATE_PASSWORD`, then remove the old one from `.env`. Treat any copy made before
   that as exposed.
-- **Retiring a deployment:** "Retire an oracle contract" removes the verifier keys of all its circuits
-  with the maintenance authority: first the write circuits, then `get_value`. Nobody can write to it
-  again, and contracts that call `get_value` on it fail instead of reading its last values. Those
-  values stay visible in the chain state.
+- **Retiring a single-key deployment:** "Retire a single-key contract" removes the verifier keys of all
+  its circuits: first the write circuits, then `get_value`. Nobody can write to it again, and contracts
+  that call `get_value` on it fail instead of reading its last values. Those values stay visible in the
+  chain state.
+- **Freezing it:** the key could still put the verifier keys back. "Freeze a retired single-key
+  contract" signs one last update with it that replaces the authority with BIP-341's "nothing up my
+  sleeve" key (`50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0`), whose private key
+  nobody knows. After that nothing about the contract can be changed.
 
 ## Important notes
-
-- Timestamps only move forward: a write whose timestamp is not newer than the stored one for its key is
-  skipped (without failing the transaction), so old values cannot be written back over newer ones. A
-  timestamp in the future therefore blocks further updates of that key until that time; writers must
-  use a correct clock.
 
 - We highly recommend to use different admin accounts for every oracle smart contract you deploy.
 - Key/value oracle batch update size is fixed (10 entries), because Compact language doesn't support dynamic vectors as circuit arguments at the moment of this writing.

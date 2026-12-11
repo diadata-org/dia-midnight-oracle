@@ -12,7 +12,8 @@ import {
 import { loadLedgerEra } from '@midnight-ntwrk/midnight-js-protocol';
 import { nativeToken } from '@midnightntwrk/ledger-v9';
 import { CompiledContract } from '@midnight-ntwrk/compact-js';
-import { deployContract, findDeployedContract, submitRemoveVerifierKeyTx } from '@midnight-ntwrk/midnight-js-contracts';
+import { findDeployedContract, submitRemoveVerifierKeyTx } from '@midnight-ntwrk/midnight-js-contracts';
+import { deployWithCommittee, readOperations } from './maintenance';
 import { httpClientProofProvider } from '@midnight-ntwrk/midnight-js-http-client-proof-provider';
 import { indexerPublicDataProvider } from '@midnight-ntwrk/midnight-js-indexer-public-data-provider';
 import { NodeZkConfigProvider } from '@midnight-ntwrk/midnight-js-node-zk-config-provider';
@@ -113,27 +114,28 @@ export async function joinContract(
   return oracleContract;
 }
 
-/** Deploys the oracle with the commitment of `updaterSecret` as its updater. */
+/**
+ * Deploys the oracle with the commitment of `updaterSecret` as its updater and a k-of-n maintenance
+ * committee as its maintenance authority (see maintenance.ts), then joins it.
+ */
 export async function deploy(
   providers: OracleProviders,
+  networkId: string,
   updaterSecret: Uint8Array,
-  privateState: OraclePrivateState = {},
+  committee: string[],
+  threshold: number,
+  maxClockAheadS: bigint,
 ): Promise<DeployedOracleContract> {
-  const commitment = updaterCommitment(updaterSecret);
-  logger.info(`Deploying oracle contract with updater commitment ${toHex(commitment)}...`);
-  const oracleContract = await deployContract(providers, {
-    compiledContract: compiledOracleContract(updaterSecret),
-    privateStateId: OraclePrivateStateId,
-    initialPrivateState: privateState,
-    args: [commitment],
-  });
-  const contractAddress = oracleContract.deployTxData.public.contractAddress;
-  logger.info(`Deployed contract at address: ${contractAddress}`);
-  logger.info(
-    "Back up this CLI's private state database (midnight-level-db in the directory the CLI was started " +
-      'from): it holds the maintenance authority key of the new contract.',
+  const address = await deployWithCommittee(
+    providers,
+    networkId,
+    compiledOracleContract(updaterSecret),
+    updaterSecret,
+    committee,
+    threshold,
+    maxClockAheadS,
   );
-  return oracleContract;
+  return joinContract(providers, address, updaterSecret);
 }
 
 /**
@@ -149,8 +151,17 @@ export async function checkUpdaterSecret(
   if (!state) {
     return false;
   }
+  logger.info(`Writer clock limit: ${state.max_clock_ahead_s} s ahead of the block time.`);
+  const pending = state.pending_updater_commitment;
+  if (pending.is_some) {
+    logger.info(`An updater handover is pending, to commitment ${toHex(pending.value)}.`);
+  }
   if (updaterSecret === undefined) {
     logger.info('No MIDNIGHT_UPDATER_SECRET set: this session can read the oracle but not write to it.');
+    return false;
+  }
+  if (pending.is_some && toHex(updaterCommitment(updaterSecret)) === toHex(pending.value)) {
+    logger.info('MIDNIGHT_UPDATER_SECRET is the proposed new updater: accept the handover to take over.');
     return false;
   }
   if (toHex(updaterCommitment(updaterSecret)) !== toHex(state.updater_commitment)) {
@@ -164,27 +175,32 @@ export async function checkUpdaterSecret(
   return true;
 }
 
-// The circuits that write to the oracle, then `get_value`. Removing the write circuits' verifier
-// keys makes every write impossible; removing `get_value`'s makes cross-contract reads fail instead of
-// returning the last, ageing values. Reads go last, so a retirement that stops halfway still has writes
-// disabled.
-export const RETIRE_CIRCUITS = ['set_value', 'set_multiple_values', 'change_oracle_updater', 'get_value'] as const;
-
 /**
- * Retires an oracle deployment: removes the verifier keys of all its circuits with the contract's
- * maintenance authority, which must be in this CLI's private state database (it is when this CLI
- * deployed the contract). Afterwards nobody can write to it and contracts calling `get_value` fail;
- * its last values stay readable from the chain state.
+ * Retires an oracle deployment whose maintenance authority is a single key in this CLI's database:
+ * removes the verifier keys of all its circuits, `get_value` last, so a retirement that stops halfway
+ * still has writes disabled. Afterwards nobody can write to it and contracts calling `get_value` fail;
+ * its last values stay readable from the chain state. Freeze it afterwards (freezeContract), or its
+ * key could put the verifier keys back. Contracts with a committee are retired with a signed update.
  */
 export async function retireContract(providers: OracleProviders, contractAddress: string): Promise<void> {
   assertIsContractAddress(contractAddress);
-  for (const circuitId of RETIRE_CIRCUITS) {
+  const operations = await readOperations(providers, contractAddress);
+  const ordered = [...operations.filter((op) => op !== 'get_value'), ...operations.filter((op) => op === 'get_value')];
+  for (const circuitId of ordered) {
     logger.info(`Removing the verifier key of ${circuitId} from ${contractAddress}...`);
-    const result = await submitRemoveVerifierKeyTx(providers, compiledOracleContract(), contractAddress, circuitId);
+    const result = await submitRemoveVerifierKeyTx(
+      providers,
+      compiledOracleContract(),
+      contractAddress,
+      circuitId as never,
+    );
     logger.info(`Removed ${circuitId}: transaction ${result.public.txId} in block ${result.public.blockHeight}`);
   }
   logger.info(`${contractAddress} is retired: no circuit of it can be called any more.`);
 }
+
+/** The writer's clock for a write, in Unix seconds; the contract checks it against the block time. */
+const nowSeconds = () => BigInt(Math.floor(Date.now() / 1000));
 
 export async function setValue(
   oracleContract: DeployedOracleContract,
@@ -192,7 +208,7 @@ export async function setValue(
   value: OracleValue,
 ): Promise<{ txId: string; blockHeight: number }> {
   logger.info('Performing oracle value update...');
-  const finalizedTxData = await oracleContract.callTx.set_value(key, value);
+  const finalizedTxData = await oracleContract.callTx.set_value(key, value, nowSeconds());
   logger.info(`Transaction ${finalizedTxData.public.txId} added in block ${finalizedTxData.public.blockHeight}`);
   return finalizedTxData.public;
 }
@@ -202,20 +218,48 @@ export async function setMultipleValues(
   batch: [string, OracleValue][],
 ): Promise<{ txId: string; blockHeight: number }> {
   logger.info('Performing batch oracle update...');
-  const finalizedTxData = await oracleContract.callTx.set_multiple_values(batch);
+  const finalizedTxData = await oracleContract.callTx.set_multiple_values(batch, nowSeconds());
   logger.info(`Transaction ${finalizedTxData.public.txId} added in block ${finalizedTxData.public.blockHeight}`);
   return finalizedTxData.public;
 }
 
-/** Hands the updater role to the holder of the secret behind `newCommitment`. */
-export async function changeOracleUpdater(
+type TxResult = Promise<{ txId: string; blockHeight: number }>;
+
+function logTx(finalized: { public: { txId: string; blockHeight: number } }) {
+  logger.info(`Transaction ${finalized.public.txId} added in block ${finalized.public.blockHeight}`);
+  return finalized.public;
+}
+
+/** Deletes a key, e.g. a test feed or a feed to reset; its next write then lands whatever its timestamp. */
+export async function removeValue(oracleContract: DeployedOracleContract, key: string): TxResult {
+  logger.info(`Removing ${key}...`);
+  return logTx(await oracleContract.callTx.remove_value(key));
+}
+
+/** Changes the writer clock limit; the committee must have inserted set_max_clock_ahead's verifier key. */
+export async function setMaxClockAhead(oracleContract: DeployedOracleContract, seconds: bigint): TxResult {
+  logger.info(`Setting the writer clock limit to ${seconds} s...`);
+  return logTx(await oracleContract.callTx.set_max_clock_ahead(seconds));
+}
+
+/** First step of a handover: proposes the holder of the secret behind `newCommitment` as the next updater. */
+export async function proposeOracleUpdater(
   oracleContract: DeployedOracleContract,
   newCommitment: Uint8Array,
-): Promise<{ txId: string; blockHeight: number }> {
-  logger.info(`Changing the oracle updater to commitment ${toHex(newCommitment)}...`);
-  const finalizedTxData = await oracleContract.callTx.change_oracle_updater(newCommitment);
-  logger.info(`Transaction ${finalizedTxData.public.txId} added in block ${finalizedTxData.public.blockHeight}`);
-  return finalizedTxData.public;
+): TxResult {
+  logger.info(`Proposing commitment ${toHex(newCommitment)} as the next oracle updater...`);
+  return logTx(await oracleContract.callTx.propose_oracle_updater(newCommitment));
+}
+
+export async function cancelOracleUpdaterHandover(oracleContract: DeployedOracleContract): TxResult {
+  logger.info('Cancelling the pending updater handover...');
+  return logTx(await oracleContract.callTx.cancel_oracle_updater_handover());
+}
+
+/** Second step of a handover, run with the new updater's secret: takes over the updater role. */
+export async function acceptOracleUpdater(oracleContract: DeployedOracleContract): TxResult {
+  logger.info('Accepting the updater handover...');
+  return logTx(await oracleContract.callTx.accept_oracle_updater());
 }
 
 export async function displayOracleValue(

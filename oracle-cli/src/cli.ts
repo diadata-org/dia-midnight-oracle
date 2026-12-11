@@ -12,6 +12,7 @@ import { type StartedDockerComposeEnvironment, type DockerComposeEnvironment } f
 import { type OracleProviders, type DeployedOracleContract, type WalletKeys } from './common-types';
 import { type Config, StandaloneConfig, StandaloneE2EConfig, privateStatePassword } from './config';
 import * as api from './api';
+import * as maintenance from './maintenance';
 import { WalletSeeds } from '@midnight-ntwrk/wallet-sdk-hd';
 import * as bip39 from 'bip39';
 
@@ -27,18 +28,36 @@ const GENESIS_MINT_WALLET_SEED = '0000000000000000000000000000000000000000000000
 
 const DEPLOY_OR_JOIN_QUESTION = `
 You can do one of the following:
-  1. Deploy a new oracle contract
+  1. Deploy a new oracle contract (with the maintenance committee from .env)
   2. Join an existing oracle contract
-  3. Retire an oracle contract: remove all its circuits (maintenance authority)
-  4. Exit
+  3. Maintenance: prepare an update for the committee to sign
+  4. Maintenance: submit an update with the members' signatures
+  5. Maintenance: show a contract's maintenance authority
+  6. Retire a single-key contract: remove all its circuits (key in this CLI's database)
+  7. Freeze a retired single-key contract: replace its authority with the burn key
+  8. Exit
+Which would you like to do? `;
+
+const MAINTENANCE_UPDATE_QUESTION = `
+Which update?
+  1. Close the clock-limit window: remove set_max_clock_ahead's verifier key (right after deploying)
+  2. Open the clock-limit window: insert set_max_clock_ahead's verifier key from this build
+  3. Liveness check: replace the authority with itself (changes nothing; proves the committee can sign)
+  4. Replace the committee with the one in .env (MIDNIGHT_MAINTENANCE_COMMITTEE / _THRESHOLD)
+  5. Retire: remove the verifier keys of all circuits (get_value last)
+  6. Back
 Which would you like to do? `;
 
 const MAIN_LOOP_QUESTION = `
 You can do one of the following:
   1. Insert/Update oracle value
   2. Query oracle value stored at <key>
-  3. Change the oracle updater (new secret)
-  4. Exit
+  3. Remove the value stored at <key>
+  4. Propose a new oracle updater (creates a new secret)
+  5. Cancel the pending updater handover
+  6. Accept the updater handover (run with the new secret as MIDNIGHT_UPDATER_SECRET)
+  7. Set the writer clock limit (the committee must have opened the clock-limit window)
+  8. Exit
 Which would you like to do? `;
 
 /** The updater secret of this session, from MIDNIGHT_UPDATER_SECRET (64 hex characters). */
@@ -56,38 +75,170 @@ function createUpdaterSecret(config: Config, purpose: string): Uint8Array {
   const file = path.resolve(`updater-secret-${config.networkId}-${purpose}-${Date.now()}.hex`);
   fs.writeFileSync(file, `${toHex(secret)}\n`, { mode: 0o600, flag: 'wx' });
   logger.info(
-    `Wrote a new oracle updater secret to ${file}. Store it in your secret manager and set it as ` +
-      'MIDNIGHT_UPDATER_SECRET for the feeder and this CLI, then delete the file. Anyone holding it can ' +
-      `write to the oracle. Commitment stored on chain: ${toHex(updaterCommitment(secret))}`,
+    `Wrote a new oracle updater secret to ${file}. Store it in your secret manager, then delete the file. ` +
+      `Anyone holding it can write to the oracle once it is the updater. Commitment: ${toHex(updaterCommitment(secret))}`,
   );
   return secret;
 }
 
+async function askAddress(rli: Interface, question: string): Promise<string> {
+  return (await rli.question(question)).trim();
+}
+
 async function join(providers: OracleProviders, rli: Interface): Promise<DeployedOracleContract> {
-  const contractAddress = await rli.question('What is the contract address (in hex)? ');
+  const contractAddress = await askAddress(rli, 'What is the contract address (in hex)? ');
   return api.joinContract(providers, contractAddress, updaterSecretFromEnv());
 }
 
 async function deployNew(providers: OracleProviders, config: Config): Promise<DeployedOracleContract> {
+  const { committee, threshold } = maintenance.committeeFromEnv();
   const fromEnv = updaterSecretFromEnv();
   if (fromEnv !== undefined) {
     logger.info('Deploying with the updater secret from MIDNIGHT_UPDATER_SECRET.');
   }
-  return api.deploy(providers, fromEnv ?? createUpdaterSecret(config, 'deploy'));
+  return api.deploy(
+    providers,
+    config.networkId,
+    fromEnv ?? createUpdaterSecret(config, 'deploy'),
+    committee,
+    threshold,
+    maintenance.maxClockAheadFromEnv(),
+  );
+}
+
+async function prepareMaintenance(providers: OracleProviders, rli: Interface, config: Config): Promise<void> {
+  const contract = await askAddress(rli, 'Contract address (in hex)? ');
+  const authority = await maintenance.readAuthority(providers, contract);
+  const outFile = path.resolve(`maintenance-${contract.slice(0, 12)}-${authority.counter}-${Date.now()}.json`);
+  const choice = await rli.question(MAINTENANCE_UPDATE_QUESTION);
+  const operations = await maintenance.readOperations(providers, contract);
+  const clockCircuit = maintenance.CLOCK_LIMIT_CIRCUIT;
+  switch (choice) {
+    case '1':
+      if (!operations.includes(clockCircuit)) {
+        logger.info(`The clock-limit window of ${contract} is already closed.`);
+        return;
+      }
+      await maintenance.prepareUpdate(
+        providers,
+        config.networkId,
+        contract,
+        [{ type: 'remove-verifier-key', circuit: clockCircuit }],
+        `Close the clock-limit window: remove the verifier key of ${clockCircuit}`,
+        outFile,
+      );
+      return;
+    case '2': {
+      if (operations.includes(clockCircuit)) {
+        logger.info(`The clock-limit window of ${contract} is already open.`);
+        return;
+      }
+      const verifierKey = Buffer.from(await providers.zkConfigProvider.getVerifierKey(clockCircuit as never)).toString(
+        'hex',
+      );
+      await maintenance.prepareUpdate(
+        providers,
+        config.networkId,
+        contract,
+        [{ type: 'insert-verifier-key', circuit: clockCircuit, verifierKey }],
+        `Open the clock-limit window: insert the verifier key of ${clockCircuit} from this build`,
+        outFile,
+      );
+      return;
+    }
+    case '3':
+      await maintenance.prepareUpdate(
+        providers,
+        config.networkId,
+        contract,
+        [{ type: 'replace-authority', committee: authority.committee, threshold: authority.threshold }],
+        `Liveness check: keep the ${authority.threshold}-of-${authority.committee.length} committee unchanged`,
+        outFile,
+      );
+      return;
+    case '4': {
+      const { committee, threshold } = maintenance.committeeFromEnv();
+      await maintenance.prepareUpdate(
+        providers,
+        config.networkId,
+        contract,
+        [{ type: 'replace-authority', committee, threshold }],
+        `Replace the committee with a ${threshold}-of-${committee.length} committee: ${committee.join(', ')}`,
+        outFile,
+      );
+      return;
+    }
+    case '5': {
+      const ordered = [
+        ...operations.filter((op) => op !== 'get_value'),
+        ...operations.filter((op) => op === 'get_value'),
+      ];
+      await maintenance.prepareUpdate(
+        providers,
+        config.networkId,
+        contract,
+        ordered.map((circuit) => ({ type: 'remove-verifier-key' as const, circuit })),
+        `Retire: remove the verifier keys of ${ordered.join(', ')}`,
+        outFile,
+      );
+      return;
+    }
+    default:
+      return;
+  }
+}
+
+async function submitMaintenance(providers: OracleProviders, rli: Interface, config: Config): Promise<void> {
+  const updateFile = (await rli.question('Update file? ')).trim();
+  const sigFiles = (await rli.question('Signature files (separated by spaces)? ')).trim().split(/\s+/);
+  const update = maintenance.readUpdateFile(updateFile);
+  const signatures = sigFiles.filter(Boolean).map((f) => JSON.parse(fs.readFileSync(f, 'utf8')));
+  logger.info(`Update: ${update.description} (contract ${update.contract}, counter ${update.counter})`);
+  const confirm = await rli.question('Type "submit" to submit it: ');
+  if (confirm.trim() !== 'submit') {
+    logger.info('Not submitted.');
+    return;
+  }
+  await maintenance.submitSignedUpdate(providers, config.networkId, update, signatures);
+}
+
+async function showAuthority(providers: OracleProviders, rli: Interface): Promise<void> {
+  const contract = await askAddress(rli, 'Contract address (in hex)? ');
+  const a = await maintenance.readAuthority(providers, contract);
+  const frozen = a.committee.length === 1 && a.committee[0] === maintenance.BURN_KEY.value;
+  logger.info(
+    `Maintenance authority of ${contract}: ${a.threshold}-of-${a.committee.length}, counter ${a.counter}` +
+      `${frozen ? ' (frozen: burn key)' : ''}\n${a.committee.map((k, i) => `  #${i} ${k}`).join('\n')}`,
+  );
+  logger.info(
+    `Circuits with a verifier key: ${(await maintenance.readOperations(providers, contract)).join(', ') || 'none'}`,
+  );
 }
 
 async function retire(providers: OracleProviders, rli: Interface): Promise<void> {
-  const contractAddress = (await rli.question('Address of the contract to retire (in hex)? ')).trim();
+  const contractAddress = await askAddress(rli, 'Address of the contract to retire (in hex)? ');
   const confirm = await rli.question(
-    `This permanently removes set_value, set_multiple_values, change_oracle_updater and get_value from ` +
-      `${contractAddress}: nobody, including the feeder, can write to it again, and contracts reading it fail. ` +
-      'Type "retire" to continue: ',
+    `This permanently removes all circuits of ${contractAddress}: nobody, including the feeder, can write to it ` +
+      'again, and contracts reading it fail. Type "retire" to continue: ',
   );
   if (confirm.trim() !== 'retire') {
     logger.info('Not retired.');
     return;
   }
   await api.retireContract(providers, contractAddress);
+}
+
+async function freeze(providers: OracleProviders, rli: Interface, config: Config): Promise<void> {
+  const contractAddress = await askAddress(rli, 'Address of the retired contract to freeze (in hex)? ');
+  const confirm = await rli.question(
+    `This replaces the maintenance authority of ${contractAddress} with a key nobody can sign for: its verifier ` +
+      'keys can never be restored and nothing about it can be changed again. Type "freeze" to continue: ',
+  );
+  if (confirm.trim() !== 'freeze') {
+    logger.info('Not frozen.');
+    return;
+  }
+  await maintenance.freezeContract(providers, config.networkId, contractAddress);
 }
 
 async function deployOrJoin(
@@ -103,9 +254,21 @@ async function deployOrJoin(
       case '2':
         return join(providers, rli);
       case '3':
-        await retire(providers, rli);
+        await prepareMaintenance(providers, rli, config);
         break;
       case '4':
+        await submitMaintenance(providers, rli, config);
+        break;
+      case '5':
+        await showAuthority(providers, rli);
+        break;
+      case '6':
+        await retire(providers, rli);
+        break;
+      case '7':
+        await freeze(providers, rli, config);
+        break;
+      case '8':
         logger.info('Exiting...');
         return null;
       default:
@@ -121,29 +284,52 @@ async function mainLoop(providers: OracleProviders, rli: Interface, config: Conf
   }
   while (true) {
     const choice = await rli.question(MAIN_LOOP_QUESTION);
-    let key: string;
-
     switch (choice) {
-      case '1':
-        key = await rli.question('\nKey: ');
+      case '1': {
+        const key = await rli.question('\nKey: ');
         const value = BigInt(await rli.question('Value: '));
-        const timestamp = BigInt(await rli.question('Timestamp: '));
+        const timestamp = BigInt(await rli.question('Timestamp (Unix ms, not in the future): '));
         await api.setValue(oracleContract, key, { value, timestamp });
         break;
-      case '2':
-        key = await rli.question('\nKey: ');
+      }
+      case '2': {
+        const key = await rli.question('\nKey: ');
         await api.displayOracleValue(providers, oracleContract, key);
         break;
-      case '3': {
-        const newSecret = createUpdaterSecret(config, 'rotate');
-        await api.changeOracleUpdater(oracleContract, updaterCommitment(newSecret));
-        logger.info(
-          'The updater is now the new secret. Update MIDNIGHT_UPDATER_SECRET for the feeder and restart ' +
-            'this CLI with it before writing again.',
-        );
-        return;
       }
-      case '4':
+      case '3': {
+        const key = (await rli.question('\nKey to remove: ')).trim();
+        const confirm = await rli.question(`Type "${key}" again to remove it: `);
+        if (confirm.trim() === key) {
+          await api.removeValue(oracleContract, key);
+        } else {
+          logger.info('Not removed.');
+        }
+        break;
+      }
+      case '4': {
+        const newSecret = createUpdaterSecret(config, 'handover');
+        await api.proposeOracleUpdater(oracleContract, updaterCommitment(newSecret));
+        logger.info(
+          'Proposed. The current updater keeps writing until the handover is accepted: restart this CLI with the new ' +
+            'secret as MIDNIGHT_UPDATER_SECRET, join and accept (option 6), then switch the feeder to it.',
+        );
+        break;
+      }
+      case '5':
+        await api.cancelOracleUpdaterHandover(oracleContract);
+        break;
+      case '6':
+        await api.acceptOracleUpdater(oracleContract);
+        logger.info("This secret is now the oracle updater. Update the feeder's MIDNIGHT_UPDATER_SECRET.");
+        break;
+      case '7': {
+        const seconds = BigInt((await rli.question('\nNew writer clock limit in seconds (1 to 86400): ')).trim());
+        await api.setMaxClockAhead(oracleContract, seconds);
+        logger.info('Done. Have the committee close the clock-limit window again.');
+        break;
+      }
+      case '8':
         logger.info('Exiting...');
         return;
       default:
@@ -198,6 +384,7 @@ function mapContainerPort(env: StartedDockerComposeEnvironment, url: string, con
 export async function run(config: Config, _logger: Logger, dockerEnv?: DockerComposeEnvironment): Promise<void> {
   logger = _logger;
   api.setLogger(_logger);
+  maintenance.setMaintenanceLogger(_logger);
   const rli = createInterface({ input, output, terminal: true });
   let env;
   if (dockerEnv !== undefined) {

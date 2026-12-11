@@ -19,7 +19,8 @@
     "start-preprod": "npm run build && npm run preprod",
     "start-mainnet": "npm run build && npm run mainnet",
     "start-testnet-remote-ps": "npm run build && npm run testnet-remote-ps",
-    "start-standalone-e2e": "npm run build && npm run standalone-e2e"
+    "start-standalone-e2e": "npm run build && npm run standalone-e2e",
+    "maintenance-signer": "node --experimental-specifier-resolution=node --loader ts-node/esm src/maintenance-signer.ts"
   },
   "dependencies": {
     "@dia/midnight-oracle-contract": "*"
