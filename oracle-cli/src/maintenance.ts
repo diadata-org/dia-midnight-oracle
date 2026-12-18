@@ -306,21 +306,16 @@ export async function submitSignedUpdate(
   );
 }
 
-/**
- * Freezes a retired contract whose authority is a single key held in this CLI's database: one last
- * update, signed by that key, replaces the authority with the burn key, so nobody can restore its
- * verifier keys or change it in any other way again.
- */
-export async function freezeContract(providers: OracleProviders, networkId: string, contract: string): Promise<void> {
+/** The key in this CLI's database that is the single-key maintenance authority of `contract`. */
+async function storedAuthorityKey(providers: OracleProviders, contract: string) {
   const authority = await readAuthority(providers, contract);
   if (authority.committee.length === 1 && authority.committee[0] === BURN_KEY.value) {
-    logger.info(`${contract} is already frozen (its authority is the burn key).`);
-    return;
+    return { authority, signingKey: undefined, frozen: true };
   }
   if (authority.committee.length !== 1 || authority.threshold !== 1) {
     throw new Error(
-      `${contract} has a ${authority.threshold}-of-${authority.committee.length} committee: freeze it with a signed ` +
-        'replace-authority update instead',
+      `${contract} has a ${authority.threshold}-of-${authority.committee.length} committee: change it with a signed ` +
+        'update instead',
     );
   }
   const signingKey = await providers.privateStateProvider.getSigningKey(contract as never);
@@ -330,12 +325,65 @@ export async function freezeContract(providers: OracleProviders, networkId: stri
   if (ledger.signatureVerifyingKey(signingKey as ledger.SigningKey).value !== authority.committee[0]) {
     throw new Error(`The key stored for ${contract} is not its maintenance authority (${authority.committee[0]})`);
   }
+  return { authority, signingKey: signingKey as ledger.SigningKey, frozen: false };
+}
+
+/**
+ * Retires a contract whose authority is a single key held in this CLI's database: one update, signed
+ * by that key, removes the verifier keys of all its circuits as the chain lists them, so it does not
+ * depend on the circuits of this build (an older contract can have others).
+ */
+export async function retireSingleKey(providers: OracleProviders, networkId: string, contract: string): Promise<void> {
+  const operations = await readOperations(providers, contract);
+  if (operations.length === 0) {
+    logger.info(`${contract} has no circuits left: it is already retired.`);
+    return;
+  }
+  const { authority, signingKey, frozen } = await storedAuthorityKey(providers, contract);
+  if (frozen || signingKey === undefined) {
+    throw new Error(`${contract} is frozen with circuits left (${operations.join(', ')}): nobody can remove them`);
+  }
+  let mu = buildUpdate({
+    contract,
+    counter: authority.counter.toString(),
+    updates: operations.map((circuit) => ({ type: 'remove-verifier-key' as const, circuit })),
+  });
+  mu = mu.addSignature(0n, ledger.signData(signingKey, mu.dataToSign));
+  logger.info(`Removing the verifier keys of ${operations.join(', ')} from ${contract} in one transaction...`);
+  const result = await submitIntent(
+    providers,
+    networkId,
+    ledger.Intent.new(new Date(Date.now() + TTL_MS)).addMaintenanceUpdate(mu),
+  );
+  logger.info(`Submitted: transaction ${(result as any).txId}`);
+  const left = await readOperations(providers, contract);
+  if (left.length > 0) {
+    throw new Error(`Circuits still on ${contract}: ${left.join(', ')}`);
+  }
+  logger.info(`${contract} is retired: no circuit of it can be called any more. Freeze it next (option 7).`);
+}
+
+/**
+ * Freezes a retired contract whose authority is a single key held in this CLI's database: one last
+ * update, signed by that key, replaces the authority with the burn key, so nobody can restore its
+ * verifier keys or change it in any other way again.
+ */
+export async function freezeContract(providers: OracleProviders, networkId: string, contract: string): Promise<void> {
+  const { authority, signingKey, frozen } = await storedAuthorityKey(providers, contract);
+  if (frozen || signingKey === undefined) {
+    logger.info(`${contract} is already frozen (its authority is the burn key).`);
+    return;
+  }
+  const left = await readOperations(providers, contract);
+  if (left.length > 0) {
+    throw new Error(`Retire ${contract} first (option 6): it still has the circuits ${left.join(', ')}`);
+  }
   let mu = new ledger.MaintenanceUpdate(
     contract,
     [new ledger.ReplaceAuthority(new ledger.ContractMaintenanceAuthority([BURN_KEY], 1, authority.counter + 1n))],
     authority.counter,
   );
-  mu = mu.addSignature(0n, ledger.signData(signingKey as ledger.SigningKey, mu.dataToSign));
+  mu = mu.addSignature(0n, ledger.signData(signingKey, mu.dataToSign));
   logger.info(`Replacing the maintenance authority of ${contract} with the burn key ${BURN_KEY.value}...`);
   const result = await submitIntent(
     providers,

@@ -1,0 +1,35 @@
+// Example consumer of the DIA oracle: reads a price from the oracle with a cross-contract call to
+// get_value and keeps the last value it read in its own ledger, so the read shows on chain.
+//
+// Not used by the oracle or the feeder. Compile it with `npm run compact:consumer --workspace contract`
+// and deploy and call it with oracle-cli ("Example consumer").
+
+pragma language_version >= 0.28;
+
+import CompactStandardLibrary;
+
+// Same struct and circuit signature as oracle.compact.
+export struct OracleValue {
+  value: Uint<128>,     // 18 decimals
+  timestamp: Uint<128>  // Unix milliseconds of the write; 0 for a key that was never written
+}
+
+contract DiaOracle {
+  circuit get_value(key: Opaque<"string">): OracleValue;
+}
+
+// The oracle this consumer reads, fixed at deployment.
+export ledger oracle: DiaOracle;
+export ledger last_key: Opaque<"string">;
+export ledger last_value: OracleValue;
+
+constructor(oracle_address: DiaOracle) {
+  oracle = disclose(oracle_address);
+}
+
+export circuit read_price(key: Opaque<"string">): OracleValue {
+  const v = oracle.get_value(disclose(key));
+  last_key = disclose(key);
+  last_value = v;
+  return v;
+}

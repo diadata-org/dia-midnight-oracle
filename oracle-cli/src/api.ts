@@ -12,8 +12,8 @@ import {
 import { loadLedgerEra } from '@midnight-ntwrk/midnight-js-protocol';
 import { nativeToken } from '@midnightntwrk/ledger-v9';
 import { CompiledContract } from '@midnight-ntwrk/compact-js';
-import { findDeployedContract, submitRemoveVerifierKeyTx } from '@midnight-ntwrk/midnight-js-contracts';
-import { deployWithCommittee, readContractState, readOperations } from './maintenance';
+import { findDeployedContract } from '@midnight-ntwrk/midnight-js-contracts';
+import { deployWithCommittee, readContractState } from './maintenance';
 import { httpClientProofProvider } from '@midnight-ntwrk/midnight-js-http-client-proof-provider';
 import { indexerPublicDataProvider } from '@midnight-ntwrk/midnight-js-indexer-public-data-provider';
 import { NodeZkConfigProvider } from '@midnight-ntwrk/midnight-js-node-zk-config-provider';
@@ -208,23 +208,6 @@ export async function checkUpdaterSecret(
  * its last values stay readable from the chain state. Freeze it afterwards (freezeContract), or its
  * key could put the verifier keys back. Contracts with a committee are retired with a signed update.
  */
-export async function retireContract(providers: OracleProviders, contractAddress: string): Promise<void> {
-  assertIsContractAddress(contractAddress);
-  const operations = await readOperations(providers, contractAddress);
-  const ordered = [...operations.filter((op) => op !== 'get_value'), ...operations.filter((op) => op === 'get_value')];
-  for (const circuitId of ordered) {
-    logger.info(`Removing the verifier key of ${circuitId} from ${contractAddress}...`);
-    const result = await submitRemoveVerifierKeyTx(
-      providers,
-      compiledOracleContract(),
-      contractAddress,
-      circuitId as never,
-    );
-    logger.info(`Removed ${circuitId}: transaction ${result.public.txId} in block ${result.public.blockHeight}`);
-  }
-  logger.info(`${contractAddress} is retired: no circuit of it can be called any more.`);
-}
-
 /** The writer's clock for a write, in Unix seconds; the contract checks it against the block time. */
 const nowSeconds = () => BigInt(Math.floor(Date.now() / 1000));
 

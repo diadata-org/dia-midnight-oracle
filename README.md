@@ -158,6 +158,32 @@ database, `midnight-level-db` in the directory the CLI was started from, encrypt
   sleeve" key (`50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0`), whose private key
   nobody knows. After that nothing about the contract can be changed.
 
+## Example consumer
+
+`contract/src/consumer.compact` is a minimal contract that reads the oracle on chain: `read_price(key)`
+calls the oracle's `get_value` across contracts and stores the result in its own ledger (`last_key`,
+`last_value`). The oracle address is fixed when the consumer is deployed.
+
+```compact
+contract DiaOracle { circuit get_value(key: Opaque<"string">): OracleValue; }
+export ledger oracle: DiaOracle;
+
+export circuit read_price(key: Opaque<"string">): OracleValue {
+  const v = oracle.get_value(disclose(key));
+  ...
+}
+```
+
+1. Compile it: `npm run compact:consumer --workspace contract` (writes `contract/src/managed/consumer`).
+2. In the CLI, choose "Example consumer", then "Deploy a consumer" with the oracle address.
+3. Choose "Read a price through a deployed consumer" with the consumer address and a key such as
+   `BTC/USD`. The CLI prints the value, the timestamp and the transaction.
+
+The call is one transaction with two proofs, the consumer's `read_price` and the oracle's `get_value`.
+The app proving it needs the oracle's generated module and its `get_value` keys from the deployed
+build (`contract/src/managed/oracle`, or the published artifacts): the runtime and the prover check
+them against the verifier key of `get_value` on chain.
+
 ## Important notes
 
 - We highly recommend to use different admin accounts for every oracle smart contract you deploy.

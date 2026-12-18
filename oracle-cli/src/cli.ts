@@ -13,6 +13,7 @@ import { type OracleProviders, type DeployedOracleContract, type WalletKeys } fr
 import { type Config, StandaloneConfig, StandaloneE2EConfig, privateStatePassword } from './config';
 import * as api from './api';
 import * as maintenance from './maintenance';
+import * as consumer from './consumer';
 import { WalletSeeds } from '@midnight-ntwrk/wallet-sdk-hd';
 import * as bip39 from 'bip39';
 
@@ -36,7 +37,8 @@ You can do one of the following:
   6. Retire a single-key contract: remove all its circuits (key in this CLI's database)
   7. Freeze a retired single-key contract: replace its authority with the burn key
   8. Estimate the deploy fee (submits nothing)
-  9. Exit
+  9. Example consumer: deploy one, or read a price through one
+  10. Exit
 Which would you like to do? `;
 
 const MAINTENANCE_UPDATE_QUESTION = `
@@ -216,7 +218,7 @@ async function showAuthority(providers: OracleProviders, rli: Interface): Promis
   );
 }
 
-async function retire(providers: OracleProviders, rli: Interface): Promise<void> {
+async function retire(providers: OracleProviders, rli: Interface, config: Config): Promise<void> {
   const contractAddress = await askAddress(rli, 'Address of the contract to retire (in hex)? ');
   const confirm = await rli.question(
     `This permanently removes all circuits of ${contractAddress}: nobody, including the feeder, can write to it ` +
@@ -226,7 +228,7 @@ async function retire(providers: OracleProviders, rli: Interface): Promise<void>
     logger.info('Not retired.');
     return;
   }
-  await api.retireContract(providers, contractAddress);
+  await maintenance.retireSingleKey(providers, config.networkId, contractAddress);
 }
 
 async function freeze(providers: OracleProviders, rli: Interface, config: Config): Promise<void> {
@@ -240,6 +242,31 @@ async function freeze(providers: OracleProviders, rli: Interface, config: Config
     return;
   }
   await maintenance.freezeContract(providers, config.networkId, contractAddress);
+}
+
+const CONSUMER_QUESTION = `
+Example consumer (contract/src/consumer.compact, compiled with npm run compact:consumer --workspace contract):
+  1. Deploy a consumer that reads a given oracle
+  2. Read a price through a deployed consumer (one transaction: the consumer calls the oracle's get_value)
+  3. Back
+Which would you like to do? `;
+
+async function exampleConsumer(providers: OracleProviders, rli: Interface, config: Config): Promise<void> {
+  switch ((await rli.question(CONSUMER_QUESTION)).trim()) {
+    case '1': {
+      const oracle = await askAddress(rli, 'Address of the oracle the consumer reads (in hex)? ');
+      await consumer.deployConsumer(providers, config, oracle);
+      break;
+    }
+    case '2': {
+      const address = await askAddress(rli, 'Address of the consumer (in hex)? ');
+      const key = (await rli.question('Key to read (e.g. BTC/USD)? ')).trim();
+      await consumer.readPrice(providers, config, address, key);
+      break;
+    }
+    default:
+      break;
+  }
 }
 
 async function deployOrJoin(
@@ -264,7 +291,7 @@ async function deployOrJoin(
         await showAuthority(providers, rli);
         break;
       case '6':
-        await retire(providers, rli);
+        await retire(providers, rli, config);
         break;
       case '7':
         await freeze(providers, rli, config);
@@ -284,6 +311,9 @@ async function deployOrJoin(
         break;
       }
       case '9':
+        await exampleConsumer(providers, rli, config);
+        break;
+      case '10':
         logger.info('Exiting...');
         return null;
       default:
@@ -400,6 +430,7 @@ export async function run(config: Config, _logger: Logger, dockerEnv?: DockerCom
   logger = _logger;
   api.setLogger(_logger);
   maintenance.setMaintenanceLogger(_logger);
+  consumer.setConsumerLogger(_logger);
   const rli = createInterface({ input, output, terminal: true });
   let env;
   if (dockerEnv !== undefined) {
